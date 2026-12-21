@@ -1026,3 +1026,14 @@ export const escrowEvents = sqliteTable("escrow_events", {
   /** UTC epoch seconds -- the event's own wall-clock when it was recorded. */
   createdAt: integer("created_at").notNull(),
 });
+
+export const sponsorSubmissions = sqliteTable("sponsor_submissions", {
+  id: text("id").primaryKey(),
+  day: text("day").notNull(),
+  classification: text("classification").notNull(),
+  caller: text("caller").notNull(),
+  hash: text("hash").notNull(),
+  reservedFee: integer("reserved_fee").notNull(),
+  chargedFee: integer("charged_fee"),
+  state: text("state").notNull().default("pending"),
+});

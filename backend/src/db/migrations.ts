@@ -12,6 +12,17 @@
 import type { Database } from "better-sqlite3";
 
 const STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS sponsor_submissions (
+    id TEXT PRIMARY KEY,
+    day TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    caller TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    reserved_fee INTEGER NOT NULL,
+    charged_fee INTEGER,
+    state TEXT NOT NULL DEFAULT 'pending'
+  )`,
+  `CREATE INDEX IF NOT EXISTS sponsor_submissions_day ON sponsor_submissions(day)`,
   `CREATE TABLE IF NOT EXISTS categories (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,

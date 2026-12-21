@@ -13,7 +13,7 @@ import { IndexedDBStorage } from "passkey-kit/storage";
 import { startAuthentication, type PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/browser";
 import { Transaction } from "@stellar/stellar-sdk";
 
-import { ApiError, apiPost } from "../api/client";
+import { ApiError, apiGet, apiPost } from "../api/client";
 
 const SESSION_STORAGE_KEY = "pactly.session";
 const NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
@@ -202,6 +202,10 @@ async function connectExisting(): Promise<Session> {
 }
 
 async function createAndDeploy(): Promise<Session> {
+  const policy = await apiGet<{ walletWasmHash: string }>("/auth/passkey-kit/config");
+  if (policy.walletWasmHash !== WALLET_WASM_HASH) {
+    throw new Error("This app and its wallet fee sponsor use different wallet builds.");
+  }
   const kit = getKit();
   const created = await kit.createWallet("Pactly", "pactly-user");
   const submitted = await apiPost<KitSubmitResponse>("/auth/passkey-kit/submit", { xdr: created.signedTx });
