@@ -151,6 +151,8 @@ impl EscrowContract {
                 amount,
                 cancel_deadline,
                 state: BookingState::Locked,
+                dispute_opener: None,
+                disputed_at: None,
             },
         );
 
@@ -333,6 +335,92 @@ impl EscrowContract {
 
         events::Forfeited { booking_id, amount }.publish(&env);
 
+        Ok(())
+    }
+
+    /// Freeze a locked deposit while either booking party contests settlement.
+    pub fn open_dispute(env: Env, booking_id: BookingId, opener: Address) -> Result<(), Error> {
+        opener.require_auth();
+        let mut booking = storage::get_booking(&env, &booking_id)?;
+        if opener != booking.client && opener != booking.professional {
+            return Err(Error::InvalidDisputeOpener);
+        }
+        if booking.state != BookingState::Locked {
+            return Err(Error::InvalidState);
+        }
+
+        let opened_at = env.ledger().timestamp();
+        booking.state = BookingState::Disputed;
+        booking.dispute_opener = Some(opener.clone());
+        booking.disputed_at = Some(opened_at);
+        storage::set_booking(&env, &booking_id, &booking);
+        events::DisputeOpened {
+            booking_id,
+            amount: booking.amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Let the original opener lift the freeze without settling the deposit.
+    pub fn withdraw_dispute(env: Env, booking_id: BookingId) -> Result<(), Error> {
+        let mut booking = storage::get_booking(&env, &booking_id)?;
+        let opener = booking.dispute_opener.clone().ok_or(Error::InvalidState)?;
+        opener.require_auth();
+        if booking.state != BookingState::Disputed {
+            return Err(Error::InvalidState);
+        }
+
+        booking.state = BookingState::Locked;
+        storage::set_booking(&env, &booking_id, &booking);
+        events::DisputeWithdrawn {
+            booking_id,
+            amount: booking.amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Distribute the whole disputed deposit according to the admin's decision.
+    pub fn resolve_dispute(
+        env: Env,
+        booking_id: BookingId,
+        to_client: i128,
+        to_professional: i128,
+    ) -> Result<(), Error> {
+        storage::get_admin(&env)?.require_auth();
+        let mut booking = storage::get_booking(&env, &booking_id)?;
+        if booking.state != BookingState::Disputed {
+            return Err(Error::InvalidState);
+        }
+        if to_client < 0
+            || to_professional < 0
+            || to_client.checked_add(to_professional) != Some(booking.amount)
+        {
+            return Err(Error::InvalidResolutionAmounts);
+        }
+
+        let token = TokenClient::new(&env, &booking.token);
+        let escrow = env.current_contract_address();
+        if to_client > 0 {
+            token.transfer(&escrow, &booking.client, &to_client);
+        }
+        if to_professional > 0 {
+            token.transfer(&escrow, &booking.professional, &to_professional);
+        }
+
+        // A full client refund is Refunded; any professional payout is Released.
+        booking.state = if to_professional == 0 {
+            BookingState::Refunded
+        } else {
+            BookingState::Released
+        };
+        storage::set_booking(&env, &booking_id, &booking);
+        events::DisputeResolved {
+            booking_id,
+            to_professional,
+        }
+        .publish(&env);
         Ok(())
     }
 }

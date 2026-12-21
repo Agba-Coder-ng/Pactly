@@ -130,3 +130,31 @@ pub struct Forfeited {
     /// Amount forfeited to the professional, in the token's smallest unit.
     pub amount: i128,
 }
+
+/// A booking's deposit was frozen at the request of one of its parties.
+#[contractevent(topics = ["dispute_opened"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeOpened {
+    #[topic]
+    pub booking_id: BookingId,
+    pub amount: i128,
+}
+
+/// The opener lifted the freeze; the deposit remains locked.
+#[contractevent(topics = ["dispute_withdrawn"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeWithdrawn {
+    #[topic]
+    pub booking_id: BookingId,
+    pub amount: i128,
+}
+
+/// The admin distributed the disputed deposit to the booking parties.
+#[contractevent(topics = ["dispute_resolved"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeResolved {
+    #[topic]
+    pub booking_id: BookingId,
+    /// Amount paid to the professional; zero denotes a full client refund.
+    pub to_professional: i128,
+}

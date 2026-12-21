@@ -64,6 +64,17 @@ test("translateHostErrorMessage maps error.rs discriminant 8 (InvalidParties)", 
   assert.equal(error.condition, "InvalidParties");
 });
 
+test("translateHostErrorMessage maps dispute error codes without shifting the old codes", () => {
+  for (const [code, condition] of [[16, "InvalidDisputeOpener"], [17, "InvalidResolutionAmounts"]] as const) {
+    const error = translateHostErrorMessage(hostErrorMessage(code));
+    assert.ok(error instanceof ChainContractError);
+    assert.equal(error.condition, condition);
+  }
+  const previous = translateHostErrorMessage(hostErrorMessage(9));
+  assert.ok(previous instanceof ChainContractError);
+  assert.equal(previous.condition, "TooEarly");
+});
+
 test("translateHostErrorMessage returns a ChainRequestError for an unrecognized contract error code", () => {
   const error = translateHostErrorMessage(hostErrorMessage(42));
   assert.ok(error instanceof ChainRequestError);
