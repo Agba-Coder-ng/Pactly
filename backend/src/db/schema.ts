@@ -1026,3 +1026,11 @@ export const escrowEvents = sqliteTable("escrow_events", {
   /** UTC epoch seconds -- the event's own wall-clock when it was recorded. */
   createdAt: integer("created_at").notNull(),
 });
+
+export const custodialSignatureAudit = sqliteTable("custodial_signature_audit", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  classification: text("classification").notNull(),
+  transactionHash: text("transaction_hash").notNull(),
+  signedAt: integer("signed_at").notNull(),
+});
