@@ -47,13 +47,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       },
     });
   } catch {
-    throw new ApiError({ code: "NETWORK", message: "Connection dropped. Your deposit is untouched." }, 0);
+    throw new ApiError({ code: "NETWORK", message: "Connection dropped. Please try again." }, 0);
   }
 
   if (!response.ok) {
     const envelope = await response
       .json()
-      .catch(() => ({ code: "unknown_error", message: "Connection dropped. Your deposit is untouched." }));
+      .catch(() => ({ code: "unknown_error", message: "Connection dropped. Please try again." }));
     throw new ApiError(envelope as ApiErrorEnvelope, response.status);
   }
 
@@ -67,18 +67,36 @@ export interface ApiRequestOptions {
   /** A fresh passkey-confirmation token (`/auth/assertion/verify`) for a
    * money action build route. */
   assertionToken?: string;
+  /** Reuse this key when an action is explicitly retried. */
+  idempotencyKey?: string;
 }
+
+const MONEY_POST_PATH = /^(?:\/bookings\/[^/]+\/(?:reschedule|lock|fund|submit|release|dispute|balance\/(?:pay|submit))|\/me\/provider\/cash-out(?:\/[^/]+\/submit)?|\/admin\/bookings\/[^/]+\/resolve)$/;
+const retryKeys = new Map<string, string>();
 
 export function apiGet<T>(path: string, token?: string): Promise<T> {
   return request<T>(path, { headers: authHeaders(token) });
 }
 
 export function apiPost<T>(path: string, body: unknown, token?: string, options: ApiRequestOptions = {}): Promise<T> {
-  return request<T>(path, {
+  const serializedBody = JSON.stringify(body);
+  const action = MONEY_POST_PATH.test(path) ? `${path}\n${serializedBody}` : undefined;
+  const idempotencyKey = action ? (options.idempotencyKey ?? retryKeys.get(action) ?? crypto.randomUUID()) : undefined;
+  if (action && idempotencyKey) retryKeys.set(action, idempotencyKey);
+  const pending = request<T>(path, {
     method: "POST",
-    headers: { ...authHeaders(token), ...assertionHeaders(options.assertionToken) },
-    body: JSON.stringify(body),
+    headers: { ...authHeaders(token), ...assertionHeaders(options.assertionToken), ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}) },
+    body: serializedBody,
   });
+  if (!action) return pending;
+  const clearKey = () => { if (retryKeys.get(action) === idempotencyKey) retryKeys.delete(action); };
+  return pending.then(
+    (value) => { clearKey(); return value; },
+    (error: unknown) => {
+      if (!(error instanceof ApiError && (error.code === "NETWORK" || error.code === "IDEMPOTENCY_IN_PROGRESS"))) clearKey();
+      throw error;
+    },
+  );
 }
 
 export function apiPut<T>(path: string, body: unknown, token?: string): Promise<T> {

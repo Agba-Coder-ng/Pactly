@@ -12,6 +12,18 @@
 import type { Database } from "better-sqlite3";
 
 const STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS idempotency_responses (
+    wallet_address TEXT NOT NULL,
+    key TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    status INTEGER,
+    response_body TEXT,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (wallet_address, key)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idempotency_responses_expiry ON idempotency_responses (expires_at)`,
   `CREATE TABLE IF NOT EXISTS categories (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,

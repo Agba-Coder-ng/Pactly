@@ -16,6 +16,17 @@
  */
 import { sqliteTable, text, integer, primaryKey, unique } from "drizzle-orm/sqlite-core";
 
+export const idempotencyResponses = sqliteTable("idempotency_responses", {
+  walletAddress: text("wallet_address").notNull(),
+  key: text("key").notNull(),
+  method: text("method").notNull(),
+  path: text("path").notNull(),
+  bodyHash: text("body_hash").notNull(),
+  status: integer("status"),
+  responseBody: text("response_body"),
+  expiresAt: integer("expires_at").notNull(),
+}, (table) => [primaryKey({ columns: [table.walletAddress, table.key] })]);
+
 /** Initial set: therapy and wellbeing, education and lessons, consulting,
  * fitness and beauty (PRD Data Model Additions). Story 5.8: admin can hide
  * a category from discovery and new applications while keeping existing

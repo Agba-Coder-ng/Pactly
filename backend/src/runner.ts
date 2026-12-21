@@ -14,6 +14,7 @@
 import { config } from "./config.js";
 import type { Db } from "./db/client.js";
 import { expireHolds } from "./services/booking.js";
+import { purgeExpiredIdempotencyResponses } from "./http/idempotency.js";
 import { realListEscrows, runReconcilerOnce } from "./escrow/trustless-work/reconciler.js";
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
@@ -132,6 +133,7 @@ export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHan
         "hold-expiry",
         async () => {
           expireHolds(db, Math.floor(Date.now() / 1000), log);
+          purgeExpiredIdempotencyResponses(db);
         },
         log,
       );
@@ -166,6 +168,7 @@ export async function runRunnerTicksOnce(db: Db, options: StartRunnerOptions = {
     "hold-expiry",
     async () => {
       expireHolds(db, Math.floor(Date.now() / 1000), log);
+      purgeExpiredIdempotencyResponses(db);
     },
     log,
   );
