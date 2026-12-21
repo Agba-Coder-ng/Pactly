@@ -41,7 +41,8 @@ import {
 } from "../db/users.js";
 import { issuePactlyJwt } from "./challenge.js";
 import { PasskeyChallengeExpiredError, PasskeyInvalidError, PasskeyUnknownError } from "./errors.js";
-import { db } from "../db/client.js";
+import { eq } from "drizzle-orm";
+import { passkeyCredentials } from "../db/schema.js";
 
 const RP_NAME = "Pactly";
 /** How long a ceremony's challenge stays valid between `/options` and
@@ -243,7 +244,7 @@ export async function finishPasskeyLogin(
     throw new PasskeyInvalidError();
   }
   const credential = await getPasskeyCredentialById(db, credentialId);
-  if (!credential) {
+  if (!credential || credential.walletContract) {
     throw new PasskeyUnknownError();
   }
 
@@ -323,10 +324,10 @@ export async function finishPasskeyLoginWithLimit(
   // Check failure limit before attempting verification
   const failureCheck = checkPasskeyFailureLimit(
     credential.failedAttempts,
-    credential.failuresResetAt,
+    credential.failuresResetAt ?? undefined,
   );
   if (failureCheck.overLimit) {
-    return { overLimit: true, waitMs: failureCheck.waitMs };
+    return { overLimit: true, waitMs: failureCheck.waitMs ?? 0 };
   }
 
   let verification;
@@ -344,7 +345,7 @@ export async function finishPasskeyLoginWithLimit(
         Number(new Date()),
       );
       if (newFailureCheck.overLimit) {
-        return { overLimit: true, waitMs: newFailureCheck.waitMs };
+        return { overLimit: true, waitMs: newFailureCheck.waitMs ?? 0 };
       }
     }
     throw error;
