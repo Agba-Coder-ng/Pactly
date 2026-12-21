@@ -13,11 +13,45 @@ import { Account, BASE_FEE, Keypair, Networks, Operation, Transaction, Transacti
 
 import { createApp, type App } from "../src/app.js";
 import { issuePactlyJwt, verifyPactlyJwt } from "../src/auth/challenge.js";
+import { createPactlySession } from "../src/auth/sessions.js";
 import { getPasskeyCredentialById, getUserByWalletAddress, insertWebauthnChallenge } from "../src/db/users.js";
 import { FakeAuthenticator } from "./fakeAuthenticator.js";
 import { openTestDatabase, closeDatabase } from "./helpers.js";
 
 const NETWORK = Networks.TESTNET;
+
+test("session routes rotate, list, revoke and reject pre-change access tokens", async () => {
+  const result = openTestDatabase();
+  try {
+    const app = createApp(result.db);
+    const wallet = Keypair.random().publicKey();
+    const first = await createPactlySession(result.db, wallet, "First browser");
+    const second = await createPactlySession(result.db, wallet, "Second browser");
+    const headers = { authorization: `Bearer ${first.token}` };
+
+    const listed = await app.request("/me/sessions", { headers });
+    assert.equal(listed.status, 200);
+    const devices = (await listed.json()) as { sessions: Array<{ id: string; current: boolean }> };
+    assert.equal(devices.sessions.length, 2);
+    assert.equal(devices.sessions.find((device) => device.id === first.sessionId)?.current, true);
+
+    const renewed = await postJson(app, "/auth/renew", { renewalToken: first.renewalToken });
+    assert.equal(renewed.status, 200);
+    const rotated = (await renewed.json()) as { token: string; renewalToken: string };
+    assert.notEqual(rotated.renewalToken, first.renewalToken);
+    assert.equal((await app.request("/me/sessions", { headers: { authorization: `Bearer ${rotated.token}` } })).status, 200);
+
+    const deleted = await app.request(`/me/sessions/${second.sessionId}`, { method: "DELETE", headers });
+    assert.equal(deleted.status, 200);
+    assert.equal((await app.request("/me/sessions", { headers: { authorization: `Bearer ${second.token}` } })).status, 401);
+
+    const legacy = await issuePactlyJwt(wallet);
+    assert.equal((await app.request("/me/sessions", { headers: { authorization: `Bearer ${legacy}` } })).status, 401);
+    const signedOut = await app.request("/auth/sign-out", { method: "POST", headers });
+    assert.equal(signedOut.status, 200);
+    assert.equal((await app.request("/me/sessions", { headers })).status, 401);
+  } finally { closeDatabase(result); }
+});
 
 function postJson(app: App, path: string, body: unknown, token?: string) {
   return app.request(path, {

@@ -626,6 +626,21 @@ export const usedChallengeNonces = sqliteTable("used_challenge_nonces", {
   usedAt: integer("used_at").notNull(),
 });
 
+export const pactlySessions = sqliteTable("pactly_sessions", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  createdAt: integer("created_at").notNull(),
+  lastSeenAt: integer("last_seen_at").notNull(),
+  device: text("device").notNull(),
+  renewalHash: text("renewal_hash").notNull(),
+  revokedAt: integer("revoked_at"),
+});
+
+export const rotatedRenewals = sqliteTable("rotated_renewals", {
+  renewalHash: text("renewal_hash").primaryKey(),
+  sessionId: text("session_id").notNull().references(() => pactlySessions.id),
+});
+
 /**
  * The anchor's JWT cache (Story 2.1): one row per wallet, keyed by wallet
  * address, so the anchor's real SEP-10 exchange is not re-run on every call

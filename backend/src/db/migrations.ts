@@ -138,6 +138,21 @@ const STATEMENTS: readonly string[] = [
     expires_at INTEGER NOT NULL,
     used_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS pactly_sessions (
+    id TEXT PRIMARY KEY,
+    wallet_address TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    device TEXT NOT NULL,
+    renewal_hash TEXT NOT NULL,
+    revoked_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS pactly_sessions_wallet ON pactly_sessions(wallet_address)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS pactly_sessions_renewal ON pactly_sessions(renewal_hash)`,
+  `CREATE TABLE IF NOT EXISTS rotated_renewals (
+    renewal_hash TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES pactly_sessions(id)
+  )`,
   `CREATE TABLE IF NOT EXISTS anchor_jwts (
     wallet_address TEXT PRIMARY KEY,
     jwt TEXT NOT NULL,

@@ -22,7 +22,6 @@ import {
 } from "./auth/assertion.js";
 import {
   buildPactlyChallenge,
-  issuePactlyJwt,
   verifyPactlyChallenge,
   verifyPactlyJwt,
 } from "./auth/challenge.js";
@@ -49,6 +48,7 @@ import {
   sessionForPasskeyKitWallet,
   submitPasskeyKitXdr,
 } from "./auth/passkeyKit.js";
+import { createPactlySession, listPactlySessions, RenewalError, revokePactlySession, rotatePactlySession, touchPactlySession } from "./auth/sessions.js";
 import { AccountFundingError, InvalidXdrError, NoCustodialAccountError } from "./custodial/errors.js";
 import { ensureAccountReady, ensureAccountReadyInBackground, type EnsureAccountReadyDeps } from "./custodial/funding.js";
 import { signXdrForWallet } from "./custodial/keys.js";
@@ -256,6 +256,8 @@ export interface Variables {
    * role-based authorization (admin/provider) is a later story's job, not
    * this one's -- see this story's own Design Notes. */
   walletAddress: string;
+  sessionId: string;
+  db: Db;
 }
 
 export type App = Hono<{ Variables: Variables }>;
@@ -276,7 +278,11 @@ export async function requirePactlyAuth(c: Context<{ Variables: Variables }>, ne
   }
   try {
     const result = await verifyPactlyJwt(token);
+    if (!touchPactlySession(c.get("db"), result.sessionId, result.walletAddress)) {
+      return c.json({ code: "unauthorized", message: "Sign in required." }, 401);
+    }
     c.set("walletAddress", result.walletAddress);
+    c.set("sessionId", result.sessionId);
   } catch (error) {
     if (error instanceof PactlyJwtError) {
       // Check if this was specifically an expired token
@@ -431,6 +437,7 @@ export interface CreateAppOptions {
 
 export function createApp(db: Db, options: CreateAppOptions = {}): App {
   const app: App = new Hono<{ Variables: Variables }>();
+  app.use("*", async (c, next) => { c.set("db", db); await next(); });
   const escrowAdapter = options.escrowAdapter ?? defaultEscrowAdapter;
   const buildBalancePaymentDeps = options.buildBalancePaymentDeps ?? {};
   const submitBalancePaymentDeps = options.submitBalancePaymentDeps ?? {};
@@ -524,8 +531,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
     try {
       const { walletAddress } = await verifyPactlyChallenge(db, transaction);
-      const token = await issuePactlyJwt(walletAddress);
-      return c.json({ token, walletAddress });
+      return c.json(await createPactlySession(db, walletAddress, c.req.header("user-agent")));
     } catch (error) {
       if (error instanceof PactlyChallengeExpiredError) {
         return c.json({ code: "challenge_expired", message: error.message }, 401);
@@ -562,7 +568,8 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       return c.json({ code: "invalid_request", message: "registrationId and response are required." }, 400);
     }
     try {
-      const session = await finishPasskeyRegistration(db, { registrationId, response }, passkeyDeps);
+      const verified = await finishPasskeyRegistration(db, { registrationId, response }, passkeyDeps);
+      const session = await createPactlySession(db, verified.walletAddress, c.req.header("user-agent"));
       // Fund and open the trustline off the response path -- the user is
       // signed in either way, and `GET /me/account` retries lazily.
       ensureAccountReadyInBackground(db, session.walletAddress, accountReadyDeps);
@@ -591,8 +598,9 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       return c.json({ code: "invalid_request", message: "loginId and response are required." }, 400);
     }
     try {
-      const session = await finishPasskeyLogin(db, { loginId, response }, passkeyDeps);
-      return c.json(session);
+      const verified = await finishPasskeyLogin(db, { loginId, response }, passkeyDeps);
+      if ("overLimit" in verified) return c.json(verified, 429);
+      return c.json(await createPactlySession(db, verified.walletAddress, c.req.header("user-agent")));
     } catch (error) {
       if (error instanceof PasskeyUnknownError) {
         return c.json({ code: "PASSKEY_UNKNOWN", message: error.message }, 404);
@@ -646,14 +654,37 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
           }
         : undefined;
     try {
-      const session = await sessionForPasskeyKitWallet(db, contractId, credential);
-      return c.json(session, 201);
+      const verified = await sessionForPasskeyKitWallet(db, contractId, credential);
+      return c.json({ ...await createPactlySession(db, verified.walletAddress, c.req.header("user-agent")), contractId }, 201);
     } catch (error) {
       if (error instanceof PasskeyKitAccountError) {
         return c.json({ code: "PASSKEY_KIT_ACCOUNT", message: error.message }, 400);
       }
       throw error;
     }
+  });
+
+  app.post("/auth/renew", async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      return c.json(await rotatePactlySession(db, body?.renewalToken));
+    } catch (error) {
+      if (error instanceof RenewalError) return c.json({ code: "unauthorized", message: error.message }, 401);
+      throw error;
+    }
+  });
+
+  app.post("/auth/sign-out", requirePactlyAuth, (c) => {
+    revokePactlySession(db, c.get("sessionId"), c.get("walletAddress"));
+    return c.json({ ok: true });
+  });
+
+  app.get("/me/sessions", requirePactlyAuth, (c) =>
+    c.json({ sessions: listPactlySessions(db, c.get("walletAddress"), c.get("sessionId")) }));
+
+  app.delete("/me/sessions/:id", requirePactlyAuth, (c) => {
+    revokePactlySession(db, c.req.param("id") ?? "", c.get("walletAddress"));
+    return c.json({ ok: true });
   });
 
   // ---------------------------------------------------------------------
@@ -687,6 +718,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       const result = await finishMoneyAssertion(
         db,
         c.get("walletAddress"),
+        c.get("sessionId"),
         { assertionId, response },
         passkeyDeps,
       );
@@ -869,8 +901,8 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     const authHeader = c.req.header("authorization");
     if (authHeader?.startsWith("Bearer ")) {
       try {
-        const { walletAddress } = await verifyPactlyJwt(authHeader.slice(7));
-        callerWalletAddress = walletAddress;
+        const { walletAddress, sessionId } = await verifyPactlyJwt(authHeader.slice(7));
+        if (touchPactlySession(db, sessionId, walletAddress)) callerWalletAddress = walletAddress;
       } catch {
         // Optional auth: malformed or invalid token is simply ignored
       }

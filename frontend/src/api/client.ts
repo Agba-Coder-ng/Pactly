@@ -5,6 +5,7 @@
  * carrying the backend's own `{code, message, details?}` envelope (AD-11)
  * -- every screen catches this shape, never a raw `Response`.
  */
+import { renewSession, tokenForRequest } from "../lib/pactlySession";
 
 export interface ApiErrorEnvelope {
   code: string;
@@ -37,18 +38,10 @@ function assertionHeaders(assertionToken?: string): HeadersInit | undefined {
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  let response: Response;
-  try {
-    response = await fetch(`/api${path}`, {
-      ...init,
-      headers: {
-        "content-type": "application/json",
-        ...init.headers,
-      },
-    });
-  } catch {
-    throw new ApiError({ code: "NETWORK", message: "Connection dropped. Your deposit is untouched." }, 0);
-  }
+  const response = await fetchWithRenewal(path, {
+    ...init,
+    headers: { "content-type": "application/json", ...Object.fromEntries(new Headers(init.headers)) },
+  });
 
   if (!response.ok) {
     const envelope = await response
@@ -61,6 +54,32 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     return undefined as T;
   }
   return (await response.json()) as T;
+}
+
+async function fetchWithRenewal(path: string, init: RequestInit): Promise<Response> {
+  const headers = new Headers(init.headers);
+  const original = headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+  let token = await tokenForRequest(original);
+  const send = async (): Promise<Response> => {
+    if (token) headers.set("authorization", `Bearer ${token}`);
+    try {
+      return await fetch(`/api${path}`, { ...init, headers });
+    } catch {
+      throw new ApiError({ code: "NETWORK", message: "Connection dropped. Your deposit is untouched." }, 0);
+    }
+  };
+  let response = await send();
+  if (response.status === 401 && token && path !== "/auth/renew") {
+    const body = await response.clone().json().catch(() => undefined) as ApiErrorEnvelope | undefined;
+    if (body?.code === "session_expired") {
+      const renewed = await renewSession(token).catch(() => undefined);
+      if (renewed) {
+        token = renewed.token;
+        response = await send();
+      }
+    }
+  }
+  return response;
 }
 
 export interface ApiRequestOptions {
@@ -97,12 +116,7 @@ export async function apiDownload(
   path: string,
   token?: string,
 ): Promise<{ blob: Blob; filename?: string }> {
-  let response: Response;
-  try {
-    response = await fetch(`/api${path}`, { headers: authHeaders(token) });
-  } catch {
-    throw new ApiError({ code: "NETWORK", message: "Connection dropped. Your deposit is untouched." }, 0);
-  }
+  const response = await fetchWithRenewal(path, { headers: authHeaders(token) });
   if (!response.ok) {
     const envelope = await response
       .json()
