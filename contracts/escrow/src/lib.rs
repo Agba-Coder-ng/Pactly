@@ -383,3 +383,6 @@ fn settle(env: &Env, booking_id: &BookingId, booking: &mut Booking, payee: Payee
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod proptests;
