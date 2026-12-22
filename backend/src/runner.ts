@@ -19,6 +19,9 @@ import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/esc
 
 const RECONCILER_INTERVAL_MS = 15_000;
 const HOLD_EXPIRY_INTERVAL_MS = 30_000;
+/** Event worker cadence. The native reconciler runs slower than this. */
+const EVENT_WORKER_INTERVAL_MS = 15_000;
+const NATIVE_RECONCILER_INTERVAL_MS = 60_000;
 
 function defaultLog(message: string): void {
   console.error(message);
@@ -67,6 +70,10 @@ export interface StartRunnerOptions {
    * row needs this to actually match that row's own platform/disputeResolver/
    * admin roles. */
   reconcilerPlatformAddress?: string;
+  eventWorkerIntervalMs?: number;
+  nativeReconcilerIntervalMs?: number;
+  runEventWorker?: () => Promise<void>;
+  runNativeReconciler?: () => Promise<void>;
 }
 
 export interface RunnerHandle {
@@ -83,13 +90,18 @@ export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHan
   const log = options.log ?? defaultLog;
   const reconcilerIntervalMs = options.reconcilerIntervalMs ?? RECONCILER_INTERVAL_MS;
   const holdExpiryIntervalMs = options.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS;
+  const eventWorkerIntervalMs = options.eventWorkerIntervalMs ?? EVENT_WORKER_INTERVAL_MS;
+  const nativeReconcilerIntervalMs = options.nativeReconcilerIntervalMs ?? NATIVE_RECONCILER_INTERVAL_MS;
   const trustlessWorkConfigComplete = options.reconcilerConfigComplete ?? defaultTrustlessWorkConfigComplete;
   const listEscrows = options.listEscrows ?? realListEscrows();
 
   let stopped = false;
   let reconcilerTimer: NodeJS.Timeout | undefined;
   let holdExpiryTimer: NodeJS.Timeout | undefined;
+  let eventWorkerTimer: NodeJS.Timeout | undefined;
+  let nativeReconcilerTimer: NodeJS.Timeout | undefined;
   let warnedConfigIncomplete = false;
+  let warnedNativeSkipped = false;
 
   function scheduleReconciler(): void {
     if (stopped) return;
@@ -140,14 +152,73 @@ export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHan
     holdExpiryTimer.unref?.();
   }
 
+  function scheduleEventWorker(): void {
+    if (stopped) return;
+    eventWorkerTimer = setTimeout(async () => {
+      await runTickIsolated(
+        "event-worker",
+        async () => {
+          if (options.runEventWorker) {
+            await options.runEventWorker();
+            return;
+          }
+          if (!config.escrowContractId) return;
+          const { runEventWorkerOnce } = await import("./chain/event-worker.js");
+          const { realFetchEvents } = await import("./chain/events.js");
+          await runEventWorkerOnce({ db, fetchEvents: realFetchEvents(), log });
+        },
+        log,
+      );
+      scheduleEventWorker();
+    }, eventWorkerIntervalMs);
+    eventWorkerTimer.unref?.();
+  }
+
+  function scheduleNativeReconciler(): void {
+    if (stopped) return;
+    nativeReconcilerTimer = setTimeout(async () => {
+      await runTickIsolated(
+        "native-reconciler",
+        async () => {
+          if (options.runNativeReconciler) {
+            await options.runNativeReconciler();
+            return;
+          }
+          if (!config.escrowContractId) {
+            if (!warnedNativeSkipped) {
+              log("[runner] native reconciler tick skipped: ESCROW_CONTRACT_ID is empty");
+              warnedNativeSkipped = true;
+            }
+            return;
+          }
+          const { runNativeReconcilerOnce } = await import("./chain/reconciler.js");
+          const { liveReadNativeBookings } = await import("./chain/reconciler-live.js");
+          await runNativeReconcilerOnce({
+            db,
+            nativeContractId: config.escrowContractId,
+            readBookings: liveReadNativeBookings(config.escrowContractId),
+            log,
+          });
+        },
+        log,
+      );
+      scheduleNativeReconciler();
+    }, nativeReconcilerIntervalMs);
+    nativeReconcilerTimer.unref?.();
+  }
+
   scheduleReconciler();
   scheduleHoldExpiry();
+  scheduleEventWorker();
+  scheduleNativeReconciler();
 
   return {
     stop: () => {
       stopped = true;
       if (reconcilerTimer) clearTimeout(reconcilerTimer);
       if (holdExpiryTimer) clearTimeout(holdExpiryTimer);
+      if (eventWorkerTimer) clearTimeout(eventWorkerTimer);
+      if (nativeReconcilerTimer) clearTimeout(nativeReconcilerTimer);
     },
   };
 }

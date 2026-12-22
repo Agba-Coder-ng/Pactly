@@ -298,6 +298,30 @@ fn initialize_requires_the_admins_own_authorization() {
     assert_eq!(client.get_admin(), admin);
 }
 
+#[test]
+fn get_booking_returns_the_stored_record_without_authorization() {
+    let f = Fixture::new(1_000_000_000);
+    f.create().unwrap().unwrap();
+    let stored = f.client_contract.get_booking(&f.booking_id);
+    assert_eq!(stored.client, f.client);
+    assert_eq!(stored.professional, f.professional);
+    assert_eq!(stored.token, f.token);
+    assert_eq!(stored.amount, f.amount);
+    assert_eq!(stored.cancel_deadline, f.cancel_deadline);
+    assert_eq!(stored.state, BookingState::Locked);
+}
+
+#[test]
+fn get_bookings_returns_none_for_an_unknown_id_without_failing_the_batch() {
+    let f = Fixture::new(1_000_000_000);
+    f.create().unwrap().unwrap();
+    let unknown = BytesN::from_array(&f.env, &[0x2e; 16]);
+    let found = f.client_contract.get_bookings(&vec![&f.env, f.booking_id.clone(), unknown]);
+    assert_eq!(found.len(), 2);
+    assert_eq!(found.get(0).unwrap().unwrap().state, BookingState::Locked);
+    assert!(found.get(1).unwrap().is_none());
+}
+
 // Matrix row: admin read after initialize.
 #[test]
 fn get_admin_returns_the_stored_admin() {

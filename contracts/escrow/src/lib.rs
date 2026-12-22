@@ -19,7 +19,7 @@ pub mod types;
 pub use error::Error;
 pub use types::{Booking, BookingId, BookingState};
 
-use soroban_sdk::{contract, contractimpl, token::TokenClient, Address, Env};
+use soroban_sdk::{contract, contractimpl, token::TokenClient, Address, Env, Vec};
 
 use storage::LEDGER_CLOSE_SECONDS;
 
@@ -68,6 +68,25 @@ impl EscrowContract {
     /// Returns [`Error::NotInitialized`] before `initialize` has run.
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         storage::get_admin(&env)
+    }
+
+    /// Read one booking. Requires no authorization and never writes.
+    ///
+    /// Minimum read-only getter needed to reconcile a native booking
+    /// against contract storage. Returns [`Error::BookingNotFound`] when
+    /// the contract has never stored `booking_id`.
+    pub fn get_booking(env: Env, booking_id: BookingId) -> Result<Booking, Error> {
+        storage::get_booking(&env, &booking_id)
+    }
+
+    /// Read several bookings in one call. An unknown id is `None` rather
+    /// than an error, so one missing id does not fail the rest of the batch.
+    pub fn get_bookings(env: Env, booking_ids: Vec<BookingId>) -> Vec<Option<Booking>> {
+        let mut found = Vec::new(&env);
+        for booking_id in booking_ids.iter() {
+            found.push_back(storage::get_booking(&env, &booking_id).ok());
+        }
+        found
     }
 
     /// Lock a booking's deposit in the contract's custody.
