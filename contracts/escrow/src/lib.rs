@@ -70,6 +70,15 @@ impl EscrowContract {
         storage::get_admin(&env)
     }
 
+    /// Read one booking. Requires no authorization and never writes.
+    ///
+    /// Minimum read-only getter needed to rebuild escrow state from a ledger
+    /// older than the RPC retention window. Returns [`Error::BookingNotFound`]
+    /// when the contract has never stored `booking_id`.
+    pub fn get_booking(env: Env, booking_id: BookingId) -> Result<Booking, Error> {
+        storage::get_booking(&env, &booking_id)
+    }
+
     /// Lock a booking's deposit in the contract's custody.
     ///
     /// Requires `client`'s authorization: only the payer can move their own
