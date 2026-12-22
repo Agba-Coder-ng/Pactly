@@ -19,7 +19,7 @@ pub mod types;
 pub use error::Error;
 pub use types::{Booking, BookingId, BookingState};
 
-use soroban_sdk::{contract, contractimpl, token::TokenClient, Address, Env};
+use soroban_sdk::{contract, contractimpl, token::TokenClient, Address, Env, Vec};
 
 use storage::LEDGER_CLOSE_SECONDS;
 
@@ -41,6 +41,13 @@ const SETTLEMENT_MARGIN_SECONDS: u64 = 30 * 86_400;
 /// the deadline but the window in which the deadline can still be acted on.
 const MAX_DEADLINE_AHEAD_SECONDS: u64 =
     storage::BUMP_LEDGERS as u64 * LEDGER_CLOSE_SECONDS - SETTLEMENT_MARGIN_SECONDS;
+
+/// Largest number of booking ids `get_bookings` will read in one call.
+///
+/// Enforced in the contract so a caller cannot turn a view into an unbounded
+/// ledger walk. The bound is public so tests and later reconcilers can size
+/// their batches against the same number.
+pub const MAX_GET_BOOKINGS: u32 = 20;
 
 #[contract]
 pub struct EscrowContract;
@@ -68,6 +75,38 @@ impl EscrowContract {
     /// Returns [`Error::NotInitialized`] before `initialize` has run.
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         storage::get_admin(&env)
+    }
+
+    /// Read one booking by id.
+    ///
+    /// Requires no authorization: booking ids are generated off chain and carry
+    /// no secret, and a client or indexer needs the record without becoming a
+    /// party. Never writes — a view call must not bump TTL, or a near-expiry
+    /// entry would turn a read into a ledger mutation.
+    ///
+    /// Returns the full [`Booking`] or [`Error::BookingNotFound`].
+    pub fn get_booking(env: Env, booking_id: BookingId) -> Result<Booking, Error> {
+        storage::get_booking(&env, &booking_id)
+    }
+
+    /// Read a bounded batch of bookings by id.
+    ///
+    /// Same authorization and write rules as [`Self::get_booking`]. The result
+    /// is aligned with `ids`: a missing, unknown or expired id yields `None` in
+    /// that slot rather than failing the whole batch, so one archived entry
+    /// near TTL expiry cannot hide the rest. A batch larger than
+    /// [`MAX_GET_BOOKINGS`] is rejected with [`Error::BatchTooLarge`] rather
+    /// than truncated.
+    pub fn get_bookings(env: Env, ids: Vec<BookingId>) -> Result<Vec<Option<Booking>>, Error> {
+        if ids.len() > MAX_GET_BOOKINGS {
+            return Err(Error::BatchTooLarge);
+        }
+
+        let mut bookings = Vec::new(&env);
+        for booking_id in ids.iter() {
+            bookings.push_back(storage::get_booking(&env, &booking_id).ok());
+        }
+        Ok(bookings)
     }
 
     /// Lock a booking's deposit in the contract's custody.
@@ -141,22 +180,19 @@ impl EscrowContract {
         // an underfunded client, say — leaves no record behind.
         TokenClient::new(&env, &token).transfer(&client, &escrow, &amount);
 
-        storage::set_booking(
-            &env,
-            &booking_id,
-            &Booking {
-                professional,
-                client,
-                token,
-                amount,
-                cancel_deadline,
-                state: BookingState::Locked,
-            },
-        );
+        let booking = Booking {
+            professional,
+            client,
+            token,
+            amount,
+            cancel_deadline,
+            state: BookingState::Locked,
+        };
+        storage::set_booking(&env, &booking_id, &booking);
 
         // Emitted last: the event is how the rest of the system learns money
         // moved, so it must not exist unless it did.
-        events::Locked { booking_id, amount }.publish(&env);
+        events::publish_locked(&env, booking_id, &booking);
 
         Ok(())
     }
@@ -204,12 +240,11 @@ impl EscrowContract {
         );
 
         booking.state = BookingState::Released;
-        let amount = booking.amount;
         storage::set_booking(&env, &booking_id, &booking);
 
         // Emitted last, for the same reason as `locked`: the event must not
         // exist unless the money really moved.
-        events::Released { booking_id, amount }.publish(&env);
+        events::publish_released(&env, booking_id, &booking);
 
         Ok(())
     }
@@ -242,9 +277,9 @@ impl EscrowContract {
         // No clock comparison anywhere in this path, deliberately: a deadline
         // that has passed is the end of the client's free-cancellation window
         // and says nothing about the professional's obligations.
-        let amount = settle(&env, &booking_id, &mut booking, Payee::Client);
+        settle(&env, &booking_id, &mut booking, Payee::Client);
 
-        events::Cancelled { booking_id, amount }.publish(&env);
+        events::publish_cancelled(&env, booking_id, &booking);
 
         Ok(())
     }
@@ -279,11 +314,11 @@ impl EscrowContract {
 
         // `<=`, not `<`: the client keeps the second the deadline names.
         if env.ledger().timestamp() <= booking.cancel_deadline {
-            let amount = settle(&env, &booking_id, &mut booking, Payee::Client);
-            events::Refunded { booking_id, amount }.publish(&env);
+            settle(&env, &booking_id, &mut booking, Payee::Client);
+            events::publish_refunded(&env, booking_id, &booking);
         } else {
-            let amount = settle(&env, &booking_id, &mut booking, Payee::Professional);
-            events::Forfeited { booking_id, amount }.publish(&env);
+            settle(&env, &booking_id, &mut booking, Payee::Professional);
+            events::publish_forfeited(&env, booking_id, &booking);
         }
 
         Ok(())
@@ -329,9 +364,9 @@ impl EscrowContract {
             return Err(Error::TooEarly);
         }
 
-        let amount = settle(&env, &booking_id, &mut booking, Payee::Professional);
+        settle(&env, &booking_id, &mut booking, Payee::Professional);
 
-        events::Forfeited { booking_id, amount }.publish(&env);
+        events::publish_forfeited(&env, booking_id, &booking);
 
         Ok(())
     }
@@ -351,8 +386,8 @@ enum Payee {
 /// Move a locked booking's whole deposit out and record where it went.
 ///
 /// The shared tail of every settlement path: transfer, then write, then the
-/// caller emits. Returns the amount moved, because the caller needs it for the
-/// event after `booking` has been handed over to storage.
+/// caller emits. `booking` is left in the resulting terminal state so the
+/// caller can publish it on the event.
 ///
 /// [`BookingState::Released`] and [`BookingState::Refunded`] partition the two
 /// destinations, so the state is derived from the payee here rather than passed
@@ -360,7 +395,7 @@ enum Payee {
 ///
 /// The event stays with the caller: the destination is shared between paths, the
 /// reason never is.
-fn settle(env: &Env, booking_id: &BookingId, booking: &mut Booking, payee: Payee) -> i128 {
+fn settle(env: &Env, booking_id: &BookingId, booking: &mut Booking, payee: Payee) {
     let (recipient, state) = match payee {
         Payee::Client => (booking.client.clone(), BookingState::Refunded),
         Payee::Professional => (booking.professional.clone(), BookingState::Released),
@@ -377,8 +412,6 @@ fn settle(env: &Env, booking_id: &BookingId, booking: &mut Booking, payee: Payee
 
     booking.state = state;
     storage::set_booking(env, booking_id, booking);
-
-    booking.amount
 }
 
 #[cfg(test)]

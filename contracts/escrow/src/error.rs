@@ -32,4 +32,12 @@ pub enum Error {
     /// A timing refusal, not an illegal state: the same call becomes legal once
     /// the booking's `cancel_deadline` has passed.
     TooEarly = 9,
+    /// `get_bookings` was asked for more ids than [`crate::MAX_GET_BOOKINGS`].
+    /// The call is rejected rather than truncated, so a caller never mistakes a
+    /// partial batch for a complete one.
+    ///
+    /// Discriminant 11, not 10: the Stellar asset contract's insufficient-balance
+    /// error is already `10`, and `try_create_booking` maps a `Contract(10)`
+    /// host error through this enum when the code is recognised.
+    BatchTooLarge = 11,
 }

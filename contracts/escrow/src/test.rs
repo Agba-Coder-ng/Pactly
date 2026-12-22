@@ -7,14 +7,14 @@ use soroban_sdk::{
         MockAuthInvoke,
     },
     token::{StellarAssetClient, TokenClient},
-    vec, Address, BytesN, ConversionError, Env, IntoVal, InvokeError, Symbol, Val, Vec,
+    vec, Address, BytesN, ConversionError, Env, IntoVal, InvokeError, Map, Symbol, Val, Vec,
 };
 
+use crate::storage::LEDGER_CLOSE_SECONDS;
 use crate::storage::{self, DataKey, BUMP_LEDGERS, BUMP_THRESHOLD_LEDGERS};
 use crate::types::{Booking, BookingId, BookingState};
-use crate::storage::LEDGER_CLOSE_SECONDS;
 use crate::{
-    EscrowContract, EscrowContractClient, Error, MAX_DEADLINE_AHEAD_SECONDS,
+    Error, EscrowContract, EscrowContractClient, MAX_DEADLINE_AHEAD_SECONDS, MAX_GET_BOOKINGS,
     SETTLEMENT_MARGIN_SECONDS,
 };
 
@@ -60,7 +60,9 @@ impl Fixture {
         client_contract.initialize(&Address::generate(&env));
 
         let token_admin = Address::generate(&env);
-        let token = env.register_stellar_asset_contract_v2(token_admin).address();
+        let token = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
         let client = Address::generate(&env);
         StellarAssetClient::new(&env, &token).mint(&client, &funding);
 
@@ -116,44 +118,95 @@ impl Fixture {
 
     /// Only the escrow's own events; the token contract emits its own transfer.
     fn own_events(&self) -> soroban_sdk::testutils::ContractEvents {
-        self.env.events().all().filter_by_contract(&self.contract_id)
+        self.env
+            .events()
+            .all()
+            .filter_by_contract(&self.contract_id)
     }
 
     /// The one money event this fixture's booking produces under `name`.
     ///
     /// All five money events share a wire shape by design — topics
-    /// `(name, booking_id)`, data `amount` — so one builder describes every one
-    /// of them, and a divergence in any would fail here.
-    fn expected_event(&self, name: Symbol) -> Vec<(Address, Vec<Val>, Val)> {
-        let topics: Vec<Val> = (name, self.booking_id.clone()).into_val(&self.env);
+    /// `(name, "v1", booking_id)` and a structured payload — so one builder
+    /// describes every one of them, and a divergence in any would fail here.
+    fn expected_event(
+        &self,
+        name: Symbol,
+        state: BookingState,
+        timestamp: u64,
+    ) -> Vec<(Address, Vec<Val>, Val)> {
+        let topics: Vec<Val> =
+            (name, symbol_short!("v1"), self.booking_id.clone()).into_val(&self.env);
+        let data: Map<Symbol, Val> = Map::from_array(
+            &self.env,
+            [
+                (
+                    Symbol::new(&self.env, "amount"),
+                    self.amount.into_val(&self.env),
+                ),
+                (
+                    Symbol::new(&self.env, "client"),
+                    self.client.clone().into_val(&self.env),
+                ),
+                (
+                    Symbol::new(&self.env, "professional"),
+                    self.professional.clone().into_val(&self.env),
+                ),
+                (Symbol::new(&self.env, "state"), state.into_val(&self.env)),
+                (
+                    Symbol::new(&self.env, "timestamp"),
+                    timestamp.into_val(&self.env),
+                ),
+                (
+                    Symbol::new(&self.env, "token"),
+                    self.token.clone().into_val(&self.env),
+                ),
+            ],
+        );
         vec![
             &self.env,
-            (
-                self.contract_id.clone(),
-                topics,
-                self.amount.into_val(&self.env),
-            ),
+            (self.contract_id.clone(), topics, data.into_val(&self.env)),
         ]
     }
 
     fn expected_locked_event(&self) -> Vec<(Address, Vec<Val>, Val)> {
-        self.expected_event(symbol_short!("locked"))
+        self.expected_event(
+            symbol_short!("locked"),
+            BookingState::Locked,
+            self.cancel_deadline,
+        )
     }
 
     fn expected_released_event(&self) -> Vec<(Address, Vec<Val>, Val)> {
-        self.expected_event(symbol_short!("released"))
+        self.expected_event(
+            symbol_short!("released"),
+            BookingState::Released,
+            self.env.ledger().timestamp(),
+        )
     }
 
     fn expected_refunded_event(&self) -> Vec<(Address, Vec<Val>, Val)> {
-        self.expected_event(symbol_short!("refunded"))
+        self.expected_event(
+            symbol_short!("refunded"),
+            BookingState::Refunded,
+            self.env.ledger().timestamp(),
+        )
     }
 
     fn expected_cancelled_event(&self) -> Vec<(Address, Vec<Val>, Val)> {
-        self.expected_event(symbol_short!("cancelled"))
+        self.expected_event(
+            symbol_short!("cancelled"),
+            BookingState::Refunded,
+            self.env.ledger().timestamp(),
+        )
     }
 
     fn expected_forfeited_event(&self) -> Vec<(Address, Vec<Val>, Val)> {
-        self.expected_event(symbol_short!("forfeited"))
+        self.expected_event(
+            symbol_short!("forfeited"),
+            BookingState::Released,
+            self.env.ledger().timestamp(),
+        )
     }
 
     /// Everything a rejected call must leave exactly as it found it.
@@ -414,6 +467,7 @@ fn error_discriminants_are_stable() {
     assert_eq!(Error::InvalidDeadline as u32, 7);
     assert_eq!(Error::InvalidParties as u32, 8);
     assert_eq!(Error::TooEarly as u32, 9);
+    assert_eq!(Error::BatchTooLarge as u32, 11);
 }
 
 // The deadline window is a product of three constants in two modules
@@ -664,7 +718,9 @@ fn create_booking_before_initialize_reports_not_initialized() {
     env.ledger().set_timestamp(NOW);
 
     let token_admin = Address::generate(&env);
-    let token = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
     let client = Address::generate(&env);
     StellarAssetClient::new(&env, &token).mint(&client, &1_000_000_000);
 
@@ -1876,6 +1932,150 @@ fn claiming_one_no_show_leaves_another_booking_untouched() {
         assert_eq!(
             storage::get_booking(&f.env, &second_id).unwrap().state,
             BookingState::Locked
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Issue #215 — public getters and versioned events
+// ---------------------------------------------------------------------------
+
+fn booking_of(f: &Fixture) -> Booking {
+    Booking {
+        professional: f.professional.clone(),
+        client: f.client.clone(),
+        token: f.token.clone(),
+        amount: f.amount,
+        cancel_deadline: f.cancel_deadline,
+        state: BookingState::Locked,
+    }
+}
+
+fn booking_id_n(env: &Env, n: u8) -> BookingId {
+    BytesN::from_array(env, &[n; 16])
+}
+
+#[test]
+fn get_booking_returns_the_full_record_without_auth_or_writes() {
+    let f = locked_fixture();
+    f.env.set_auths(&[]);
+
+    let ttl_before = f.env.as_contract(&f.contract_id, || {
+        f.env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Booking(f.booking_id.clone()))
+    });
+
+    assert_eq!(f.client_contract.get_booking(&f.booking_id), booking_of(&f));
+
+    let ttl_after = f.env.as_contract(&f.contract_id, || {
+        f.env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Booking(f.booking_id.clone()))
+    });
+    assert_eq!(ttl_after, ttl_before, "a view read must not bump TTL");
+}
+
+#[test]
+fn get_booking_for_an_unknown_id_reports_booking_not_found() {
+    let f = Fixture::new(1_000_000_000);
+    let unknown = booking_id_n(&f.env, 0xaa);
+
+    assert_eq!(
+        f.client_contract.try_get_booking(&unknown),
+        Err(Ok(Error::BookingNotFound))
+    );
+}
+
+#[test]
+fn get_bookings_returns_none_for_an_unknown_id_among_known_ids() {
+    let f = locked_fixture();
+    let unknown = booking_id_n(&f.env, 0xbb);
+    let ids = vec![&f.env, f.booking_id.clone(), unknown, f.booking_id.clone()];
+
+    let got = f.client_contract.get_bookings(&ids);
+    assert_eq!(got.len(), 3);
+    assert_eq!(got.get(0).unwrap(), Some(booking_of(&f)));
+    assert_eq!(got.get(1).unwrap(), None);
+    assert_eq!(got.get(2).unwrap(), Some(booking_of(&f)));
+}
+
+#[test]
+fn get_bookings_rejects_a_batch_larger_than_the_bound() {
+    let f = Fixture::new(1_000_000_000);
+    let mut ids = Vec::new(&f.env);
+    for n in 0..=MAX_GET_BOOKINGS {
+        ids.push_back(booking_id_n(&f.env, n as u8));
+    }
+    assert_eq!(ids.len(), MAX_GET_BOOKINGS + 1);
+    assert_eq!(
+        f.client_contract.try_get_bookings(&ids),
+        Err(Ok(Error::BatchTooLarge))
+    );
+}
+
+#[test]
+fn get_bookings_accepts_a_batch_at_the_bound() {
+    let f = Fixture::new(1_000_000_000);
+    let mut ids = Vec::new(&f.env);
+    for n in 0..MAX_GET_BOOKINGS {
+        ids.push_back(booking_id_n(&f.env, n as u8));
+    }
+    let got = f.client_contract.get_bookings(&ids);
+    assert_eq!(got.len(), MAX_GET_BOOKINGS);
+}
+
+#[test]
+fn get_bookings_near_ttl_expiry_does_not_fail_the_whole_batch() {
+    let f = locked_fixture();
+    let second_id = booking_id_n(&f.env, 0x2e);
+    f.client_contract.create_booking(
+        &second_id,
+        &f.professional,
+        &f.client,
+        &f.token,
+        &f.amount,
+        &f.cancel_deadline,
+    );
+
+    let sequence = f.env.ledger().sequence();
+    f.env
+        .ledger()
+        .set_sequence_number(sequence + BUMP_LEDGERS - 1);
+
+    f.env.as_contract(&f.contract_id, || {
+        let ttl = f
+            .env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Booking(f.booking_id.clone()));
+        assert_eq!(
+            ttl, 1,
+            "the fixture booking should be one ledger from expiry"
+        );
+    });
+
+    let unknown = booking_id_n(&f.env, 0xcc);
+    let ids = vec![&f.env, f.booking_id.clone(), unknown, second_id.clone()];
+    let got = f.client_contract.get_bookings(&ids);
+
+    assert_eq!(got.get(0).unwrap(), Some(booking_of(&f)));
+    assert_eq!(got.get(1).unwrap(), None);
+    assert_eq!(
+        got.get(2).unwrap().map(|booking| booking.amount),
+        Some(f.amount)
+    );
+
+    f.env.as_contract(&f.contract_id, || {
+        assert_eq!(
+            f.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Booking(f.booking_id.clone())),
+            1,
+            "a near-TTL read must stay read-only"
         );
     });
 }
