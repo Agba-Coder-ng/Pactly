@@ -9,6 +9,7 @@ import { BookingCard } from "../../components/BookingCard";
 import { PageMasthead } from "../../components/PageMasthead";
 import { SignInPanel } from "../../components/SignInPanel";
 import { type Session } from "../../wallet";
+import { resumeUrl } from "../../lib/resumeFlow";
 
 /** `GET /me/bookings` also carries these fields for settled bookings; the
  * shared list type predates them, so widen only this page's local view. */
@@ -141,9 +142,14 @@ export function MyBookingsPage() {
               clientReminderSilenced={booking.clientReminderSilenced}
               onToggleSilence={() => void handleToggleSilence(booking.id, Boolean(booking.clientReminderSilenced))}
               continueHref={
-                booking.escrowState === null && booking.declinedAt === null && booking.slotStartsAt !== null
-                  ? `/book/${booking.provider.id}?slot=${booking.slotStartsAt}`
+                booking.escrowState === null && booking.declinedAt === null
+                  ? resumeUrl(booking.id)
                   : undefined
+              }
+              continueLabel={
+                booking.contractId
+                  ? "Continue: sign to fund your escrow"
+                  : "Continue: finish locking your deposit"
               }
             />
           ))}

@@ -49,6 +49,7 @@ export function App() {
         <Route path="/providers/apply" element={<ApplyPage />} />
         <Route path="/providers/:id" element={<ProviderProfilePage />} />
         <Route path="/book/:providerId" element={<BookingPage />} />
+        <Route path="/bookings/:bookingId/resume" element={<RequireSession><BookingPage /></RequireSession>} />
         <Route path="/proof/:id" element={<ProofPage />} />
         <Route path="/me/bookings" element={<RequireSession><MyBookingsPage /></RequireSession>} />
         <Route path="/me/events" element={<RequireSession><EventsPage /></RequireSession>} />

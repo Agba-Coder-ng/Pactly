@@ -47,6 +47,7 @@ import { displayedQuoteIsStale, freshQuote, rememberQuote, type DisplayedQuote }
 import { signInErrorMessage } from "../../components/SignInPanel";
 import { SignInCancelledError, assertMoneyAction, signXdr, type Session } from "../../wallet";
 import { runTxPipeline } from "../../lib/txPipeline";
+import { resumeInit, resumeUrl } from "../../lib/resumeFlow";
 
 /** A human-readable display phase -- distinct from the ref-based "engine"
  * state below (review follow-up: the engine state -- which contractId is
@@ -114,9 +115,15 @@ function parseIntegerSlot(raw: string | null): number | undefined {
  * holding the slot (EXPERIENCE.md: "sign-in requested only at payment").
  */
 export function BookingPage() {
-  const { providerId } = useParams<{ providerId: string }>();
+  const { providerId: routeProviderId, bookingId: resumeBookingId } = useParams<{
+    providerId: string;
+    bookingId: string;
+  }>();
   const [searchParams] = useSearchParams();
-  const slotStartsAt = parseIntegerSlot(searchParams.get("slot"));
+  const [resumeSlotStartsAt, setResumeSlotStartsAt] = useState<number | undefined>();
+  const [resumeProviderId, setResumeProviderId] = useState<string | undefined>();
+  const providerId = routeProviderId ?? resumeProviderId;
+  const slotStartsAt = parseIntegerSlot(searchParams.get("slot")) ?? resumeSlotStartsAt;
 
   const { data: profile, isLoading: profileLoading, error: profileError } = usePublicProviderProfile(providerId);
 
@@ -434,6 +441,13 @@ export function BookingPage() {
       .then((view) => {
         if (cancelled) return;
         setBookingFacts(view);
+        if (
+          !resumeBookingId &&
+          (view.resume.step === "deploy-submitted" || view.resume.step === "fund-built" || view.resume.step === "confirming")
+        ) {
+          navigate(resumeUrl(view.id), { replace: true });
+          return;
+        }
         if (!view.deploySubmitted || view.escrowState !== null || !view.contractId) return;
         // Never overwrite a flow this tab already started.
         if (inFlightRef.current || engineRef.current.contractId) return;
@@ -447,6 +461,50 @@ export function BookingPage() {
       cancelled = true;
     };
   }, [hold, session]);
+
+  // Issue #269: /bookings/:bookingId/resume rebuilds the flow from the
+  // server's resume descriptor. No sensitive data is read from browser
+  // storage; another wallet's booking id simply 404s from the API.
+  const resumeLoadedRef = useRef(false);
+  useEffect(() => {
+    if (!resumeBookingId || !session || resumeLoadedRef.current) return;
+    resumeLoadedRef.current = true;
+    void getBooking(resumeBookingId, session)
+      .then((view) => {
+        setBookingFacts(view);
+        setResumeProviderId(view.provider.id);
+        if (view.slotStartsAt) setResumeSlotStartsAt(view.slotStartsAt);
+        setHold({
+          bookingId: view.id,
+          intakeAnswers: view.intakeAnswers,
+          holdExpiresAt: view.holdExpiresAt ?? Math.floor(Date.now() / 1000),
+          deposit: view.deposit,
+          balance: view.balance,
+          price: view.price,
+          cancelDeadline: view.cancelDeadline,
+          serverTime: view.serverTime,
+          provider: view.provider,
+        });
+        const init = resumeInit(view.resume, view.serverTime);
+        if (init.deploySubmitted && view.contractId) {
+          engineRef.current = { contractId: view.contractId, deploySubmittedAtMs: Date.now() };
+        }
+        if (init.pendingEnvelope && view.contractId) {
+          setEscrowConfirmation({ contractId: view.contractId, unsignedXdr: init.pendingEnvelope.xdr });
+        }
+        if (init.notice) setFlowNotice(init.notice);
+        setPhase(init.phase);
+      })
+      .catch((error: unknown) => {
+        resumeLoadedRef.current = false;
+        if (error instanceof ApiError && error.status === 401) {
+          handleUnauthorized();
+          return;
+        }
+        setFlowFatalError("This booking could not be found for your account.");
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resumeBookingId, session]);
 
   function handleUnauthorized(): void {
     signOut();
