@@ -21,6 +21,10 @@ const queryClient = new QueryClient({
       // The default here only covers queries that do not set it
       // explicitly (none yet, but kept conservative for what comes next).
       retry: 1,
+      // Per-resource stale times live in api/keys.ts (STALE_TIMES);
+      // this is only the floor for queries that do not set their own.
+      staleTime: 30_000,
+      refetchIntervalInBackground: false,
     },
   },
 });

@@ -22,6 +22,7 @@ import {
   usePublicProviderProfile,
   verifyAnchorChallenge,
   useTryRate,
+  queryKeys,
 } from "../../api/hooks";
 import { ApiError } from "../../api/client";
 import type { BookingView, HoldSlotResponse, LocalDepositView, QuoteResponse } from "../../api/types";
@@ -478,7 +479,7 @@ export function BookingPage() {
     setChainRefreshError(undefined);
     try {
       const refreshed = await reconcileBooking(hold.bookingId, session);
-      queryClient.setQueryData(["bookings", hold.bookingId], refreshed);
+      queryClient.setQueryData(queryKeys.booking(hold.bookingId, session.walletAddress), refreshed);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         handleUnauthorized();
