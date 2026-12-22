@@ -19,6 +19,7 @@ import { SignInPanel } from "../../components/SignInPanel";
 import { formatMoney, parseDecimalToSmallestUnit } from "../../lib/money";
 import { formatSlotDay, formatSlotTime } from "../../lib/time";
 import { signXdr, type Session } from "../../wallet";
+import { runTxPipeline } from "../../lib/txPipeline";
 
 /** Plain words only -- never SEP vocabulary, "trustline", XDR or a raw
  * anchor body (issue #1). */
@@ -93,18 +94,19 @@ export function CashOutPage() {
   const limits = balance?.limits;
 
   async function ensureAnchorAuth(activeSession: Session): Promise<boolean> {
-    const challenge = await requestCashOutAnchorChallenge(activeSession);
-    if (challenge.authenticated || !challenge.unsignedXdr) {
-      return true;
-    }
-    let signed: string;
-    try {
-      signed = await signXdr(challenge.unsignedXdr, activeSession.walletAddress);
-    } catch {
-      setNotice({ text: "Signing was cancelled. Nothing has moved.", alert: true });
+    const result = await runTxPipeline({
+      action: "cash-out anchor sign-in",
+      build: async () => {
+        const challenge = await requestCashOutAnchorChallenge(activeSession);
+        return { unsignedXdr: challenge.authenticated ? null : challenge.unsignedXdr };
+      },
+      sign: (unsignedXdr) => signXdr(unsignedXdr, activeSession.walletAddress),
+      submit: (signedXdr) => verifyCashOutAnchorChallenge(signedXdr, activeSession),
+    });
+    if (result.status !== "done") {
+      setNotice({ text: result.failure.message, alert: true });
       return false;
     }
-    await verifyCashOutAnchorChallenge(signed, activeSession);
     return true;
   }
 
@@ -120,24 +122,27 @@ export function CashOutPage() {
     try {
       const authenticated = await ensureAnchorAuth(session);
       if (!authenticated) return;
-      const started = await startCashOut(smallest, session);
-      let signed: string;
-      try {
-        signed = await signXdr(started.unsignedXdr, session.walletAddress);
-      } catch {
-        setNotice({
-          text: "Signing was cancelled. Your cash-out is saved -- you can finish it from the list below.",
-          alert: true,
-        });
+      let cashOutId = "";
+      const result = await runTxPipeline({
+        action: "cash out",
+        build: async () => {
+          const started = await startCashOut(smallest, session);
+          cashOutId = started.cashOutId;
+          return { unsignedXdr: started.unsignedXdr };
+        },
+        sign: (unsignedXdr) => signXdr(unsignedXdr, session.walletAddress),
+        submit: (signedXdr) => submitCashOut(cashOutId, signedXdr, session),
+      });
+      if (result.status === "done") {
+        setNotice({ text: "Sent. Waiting for the bank to finish your payout.", alert: false });
+        setAmount("");
+        await Promise.all([cashOutsQuery.refetch(), balanceQuery.refetch()]);
+        if (result.submitResult?.status === "paid_out") {
+          setNotice({ text: "Paid out.", alert: false });
+        }
+      } else {
+        setNotice({ text: result.failure.message, alert: true });
         await cashOutsQuery.refetch();
-        return;
-      }
-      const view = await submitCashOut(started.cashOutId, signed, session);
-      setNotice({ text: "Sent. Waiting for the bank to finish your payout.", alert: false });
-      setAmount("");
-      await Promise.all([cashOutsQuery.refetch(), balanceQuery.refetch()]);
-      if (view.status === "paid_out") {
-        setNotice({ text: "Paid out.", alert: false });
       }
     } catch (error) {
       setNotice({ text: cashOutErrorMessage(error), alert: true });

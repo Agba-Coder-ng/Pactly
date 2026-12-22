@@ -12,6 +12,7 @@ import { shortenStellarId } from "../../lib/stellar";
 import { formatSlotDay, formatSlotTime } from "../../lib/time";
 import { SignInPanel } from "../../components/SignInPanel";
 import { assertMoneyAction, signXdr, type Session } from "../../wallet";
+import { runTxPipeline } from "../../lib/txPipeline";
 import type { AdminDisputeListItem, DisputeOutcome } from "../../api/types";
 
 const REASON_LABEL: Record<AdminDisputeListItem["reason"], string> = {
@@ -73,44 +74,24 @@ function DisputeRow({
     setBusy(outcome);
     setError(undefined);
     try {
-      // Issue #13: resolving moves the deposit, so it asks the passkey for a
-      // fresh assertion before the XDR is even built. A cancelled prompt
-      // leaves the dispute untouched.
-      let assertionToken: string;
-      try {
-        assertionToken = await assertMoneyAction(session);
-      } catch {
-        setError("You didn't sign. Nothing changed -- try again whenever you're ready.");
-        return;
-      }
-      // Building the resolve XDR is itself harmless (nothing moves until it
-      // is signed) -- this page still only ever calls it on an explicit tap
-      // of one of the two outcome buttons below, never automatically.
-      const built = await resolveDispute(dispute.bookingId, outcome, session, assertionToken);
-      let signedXdr: string;
-      try {
-        signedXdr = await signXdr(built.unsignedXdr, session.walletAddress);
-      } catch (signError) {
-        if (signError instanceof ApiError && signError.status === 401) {
-          onUnauthorized();
-          return;
-        }
-        setError("That didn't go through. Nothing changed -- try again whenever you're ready.");
-        return;
-      }
-      await submitSignedTransaction(dispute.bookingId, signedXdr, session);
-      onResolved();
-    } catch (submitError) {
-      if (submitError instanceof ApiError && submitError.status === 401) {
+      const result = await runTxPipeline({
+        action: "resolve dispute",
+        assertionScope: () => assertMoneyAction(session),
+        build: async (assertionToken) => {
+          const built = await resolveDispute(dispute.bookingId, outcome, session, assertionToken!);
+          return { unsignedXdr: built.unsignedXdr };
+        },
+        sign: (unsignedXdr) => signXdr(unsignedXdr, session.walletAddress),
+        submit: (signedXdr) => submitSignedTransaction(dispute.bookingId, signedXdr, session),
+      });
+      if (result.status === "done") {
+        onResolved();
+      } else if (result.failure.failureClass === "session-expired") {
         onUnauthorized();
-        return;
-      }
-      if (submitError instanceof ApiError && submitError.code === "NOT_DISPUTE_RESOLVER") {
+      } else if (result.failure.code === "NOT_DISPUTE_RESOLVER") {
         setError("This admin account is not Pactly's own dispute resolver -- only that account may sign a resolution.");
-      } else if (submitError instanceof ApiError) {
-        setError(submitError.message);
       } else {
-        setError("Connection dropped. Nothing changed.");
+        setError(result.failure.message);
       }
     } finally {
       setBusy(undefined);

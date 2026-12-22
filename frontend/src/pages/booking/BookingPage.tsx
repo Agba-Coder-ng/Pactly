@@ -46,6 +46,7 @@ import { signingAddressMismatch } from "../../lib/walletConfirmation";
 import { displayedQuoteIsStale, freshQuote, rememberQuote, type DisplayedQuote } from "../../lib/quoteFreshness";
 import { signInErrorMessage } from "../../components/SignInPanel";
 import { SignInCancelledError, assertMoneyAction, signXdr, type Session } from "../../wallet";
+import { runTxPipeline } from "../../lib/txPipeline";
 
 /** A human-readable display phase -- distinct from the ref-based "engine"
  * state below (review follow-up: the engine state -- which contractId is
@@ -743,30 +744,28 @@ export function BookingPage() {
       } else {
         setPendingSignature({ xdr: pending.unsignedXdr, kind: "deploy" });
         setPhase("awaiting-deploy-signature");
-        let signedXdr: string;
-        try {
-          signedXdr = await signXdr(pending.unsignedXdr, session.walletAddress);
-        } catch {
-          setPendingSignature(undefined);
-          setPhase("idle");
-          setFlowNotice(`That didn't go through. The slot is still yours for ${formatCountdown(holdSecondsLeft)}.`);
-          return;
-        }
-        setPhase("submitting-deploy");
-        try {
-          await submitSignedTransaction(hold.bookingId, signedXdr, session);
-        } catch (error) {
-          if (error instanceof ApiError && error.status === 401) {
+        const deployResult = await runTxPipeline({
+          action: "deploy escrow",
+          build: async () => ({ unsignedXdr: pending.unsignedXdr }),
+          sign: (unsignedXdr) => signXdr(unsignedXdr, session.walletAddress),
+          submit: (signedXdr) => submitSignedTransaction(hold.bookingId, signedXdr, session),
+          onStage: (stage) => {
+            if (stage === "submitting") setPhase("submitting-deploy");
+          },
+        });
+        if (deployResult.status !== "done") {
+          if (deployResult.failure.failureClass === "session-expired") {
             handleUnauthorized();
             return;
           }
           setPendingSignature(undefined);
-          setPhase("deploy-failed");
-          setFlowFatalError(
-            error instanceof ApiError && error.message
-              ? error.message
-              : "Connection dropped. Your deposit is untouched.",
-          );
+          if (deployResult.failure.stage === "signing" || deployResult.failure.failureClass === "prompt-cancelled") {
+            setPhase("idle");
+            setFlowNotice(`That didn't go through. The slot is still yours for ${formatCountdown(holdSecondsLeft)}.`);
+          } else {
+            setPhase("deploy-failed");
+            setFlowFatalError(deployResult.failure.message);
+          }
           return;
         }
         engineRef.current.deploySubmittedAtMs = Date.now();
@@ -791,42 +790,42 @@ export function BookingPage() {
   async function runFundStep(): Promise<void> {
     if (!hold || !session || !engineRef.current.deploySubmittedAtMs) return;
     setPhase("building-fund");
-    // Funding moves the deposit too -- a fresh assertion, never the
-    // morning's session alone.
-    let assertionToken: string;
-    try {
-      assertionToken = await assertMoneyAction(session);
-    } catch (error) {
-      if (error instanceof SignInCancelledError) {
-        setPhase("deployed");
-        setFlowNotice(
-          `You didn't sign. Nothing changed -- the slot is still yours for ${formatCountdown(holdSecondsLeft)}.`,
-        );
-        return;
-      }
-      throw error;
-    }
-    const fundResult = await fundDepositWithRetry(
-      hold.bookingId,
-      session,
-      engineRef.current.deploySubmittedAtMs,
-      assertionToken,
-    );
-    setPendingSignature({ xdr: fundResult.unsignedXdr, kind: "fund" });
-    setPhase("awaiting-fund-signature");
-    let signedFundXdr: string;
-    try {
-      signedFundXdr = await signXdr(fundResult.unsignedXdr, session.walletAddress);
-    } catch {
+    const deploySubmittedAtMs = engineRef.current.deploySubmittedAtMs;
+    const result = await runTxPipeline({
+      action: "fund escrow",
+      // Funding moves the deposit too -- a fresh assertion, never the
+      // morning's session alone.
+      assertionScope: () => assertMoneyAction(session),
+      build: async (assertionToken) => {
+        const fundResult = await fundDepositWithRetry(hold.bookingId, session, deploySubmittedAtMs, assertionToken);
+        setPendingSignature({ xdr: fundResult.unsignedXdr, kind: "fund" });
+        setPhase("awaiting-fund-signature");
+        return { unsignedXdr: fundResult.unsignedXdr };
+      },
+      sign: (unsignedXdr) => signXdr(unsignedXdr, session.walletAddress),
+      submit: (signedXdr) => submitSignedTransaction(hold.bookingId, signedXdr, session),
+      onStage: (stage) => {
+        if (stage === "submitting") setPhase("submitting-fund");
+      },
+    });
+    if (result.status === "done") {
       setPendingSignature(undefined);
-      setPhase("deployed");
-      setFlowNotice(`That didn't go through. The slot is still yours for ${formatCountdown(holdSecondsLeft)}.`);
+      setPhase("reconciling");
       return;
     }
-    setPhase("submitting-fund");
-    await submitSignedTransaction(hold.bookingId, signedFundXdr, session);
     setPendingSignature(undefined);
-    setPhase("reconciling");
+    if (result.failure.failureClass === "session-expired") {
+      handleUnauthorized();
+      return;
+    }
+    if (result.failure.failureClass === "prompt-cancelled" || result.failure.stage === "signing") {
+      setPhase("deployed");
+      setFlowNotice(
+        `You didn't sign. Nothing changed -- the slot is still yours for ${formatCountdown(holdSecondsLeft)}.`,
+      );
+      return;
+    }
+    throw result.failure.cause instanceof Error ? result.failure.cause : new Error(result.failure.message);
   }
 
   /** The lock button's "Try again": re-issues *only* the currently pending
@@ -838,38 +837,40 @@ export function BookingPage() {
     if (inFlightRef.current) return;
     inFlightRef.current = true;
     try {
-      let signed: string;
-      try {
-        signed = await signXdr(pendingSignature.xdr, session.walletAddress);
-      } catch {
-        setFlowNotice(`That didn't go through. The slot is still yours for ${formatCountdown(holdSecondsLeft)}.`);
-        return;
-      }
-      if (pendingSignature.kind === "deploy") {
-        setPhase("submitting-deploy");
-        try {
-          await submitSignedTransaction(hold.bookingId, signed, session);
-        } catch (error) {
-          if (error instanceof ApiError && error.status === 401) {
-            handleUnauthorized();
-            return;
-          }
-          setPendingSignature(undefined);
-          setPhase("deploy-failed");
-          setFlowFatalError("Connection dropped. Your deposit is untouched.");
+      const kind = pendingSignature.kind;
+      const result = await runTxPipeline({
+        action: kind === "deploy" ? "deploy escrow" : "fund escrow",
+        build: async () => ({ unsignedXdr: pendingSignature.xdr }),
+        sign: (unsignedXdr) => signXdr(unsignedXdr, session.walletAddress),
+        submit: (signedXdr) => submitSignedTransaction(hold.bookingId, signedXdr, session),
+        onStage: (stage) => {
+          if (stage === "submitting") setPhase(kind === "deploy" ? "submitting-deploy" : "submitting-fund");
+        },
+      });
+      if (result.status !== "done") {
+        if (result.failure.failureClass === "session-expired") {
+          handleUnauthorized();
           return;
         }
+        if (result.failure.stage === "signing" || result.failure.failureClass === "prompt-cancelled") {
+          setFlowNotice(`That didn't go through. The slot is still yours for ${formatCountdown(holdSecondsLeft)}.`);
+          return;
+        }
+        if (kind === "deploy") {
+          setPendingSignature(undefined);
+          setPhase("deploy-failed");
+          setFlowFatalError(result.failure.message);
+          return;
+        }
+        throw result.failure.cause instanceof Error ? result.failure.cause : new Error(result.failure.message);
+      }
+      if (kind === "deploy") {
         engineRef.current.deploySubmittedAtMs = Date.now();
         setPendingSignature(undefined);
         refreshBookingFacts();
-        // Kept guarded (the `finally` below releases it) through the fund
-        // step too -- releasing early here would open a window for a
-        // concurrent call to re-enter while it is still running.
         await runFundStep();
         return;
       }
-      setPhase("submitting-fund");
-      await submitSignedTransaction(hold.bookingId, signed, session);
       setPendingSignature(undefined);
       setPhase("reconciling");
     } catch (error) {
@@ -889,14 +890,16 @@ export function BookingPage() {
     if (challenge.authenticated || !challenge.unsignedXdr) {
       return true;
     }
-    let signed: string;
-    try {
-      signed = await signXdr(challenge.unsignedXdr, activeSession.walletAddress);
-    } catch {
+    const result = await runTxPipeline({
+      action: "anchor sign-in",
+      build: async () => ({ unsignedXdr: challenge.unsignedXdr }),
+      sign: (unsignedXdr) => signXdr(unsignedXdr, activeSession.walletAddress),
+      submit: (signedXdr) => verifyAnchorChallenge(bookingId, signedXdr, activeSession),
+    });
+    if (result.status !== "done") {
       setLocalNotice(`That didn't go through. The slot is still yours for ${formatCountdown(holdSecondsLeft)}.`);
       return false;
     }
-    await verifyAnchorChallenge(bookingId, signed, activeSession);
     return true;
   }
 
@@ -907,14 +910,20 @@ export function BookingPage() {
   ): Promise<void> {
     if ("needsTrustline" in result && result.needsTrustline) {
       setLocalNotice("Getting your account ready");
-      let signed: string;
-      try {
-        signed = await signXdr(result.unsignedXdr, activeSession.walletAddress);
-      } catch {
+      let opened: Awaited<ReturnType<typeof submitLocalDepositTrustline>> | undefined;
+      const trustlineResult = await runTxPipeline({
+        action: "add trustline",
+        build: async () => ({ unsignedXdr: result.unsignedXdr }),
+        sign: (unsignedXdr) => signXdr(unsignedXdr, activeSession.walletAddress),
+        submit: async (signedXdr) => {
+          opened = await submitLocalDepositTrustline(bookingId, signedXdr, activeSession, depositQuote?.quote);
+          return opened;
+        },
+      });
+      if (trustlineResult.status !== "done" || !opened) {
         setLocalNotice(`That didn't go through. The slot is still yours for ${formatCountdown(holdSecondsLeft)}.`);
         return;
       }
-      const opened = await submitLocalDepositTrustline(bookingId, signed, activeSession, depositQuote?.quote);
       if ("needsTrustline" in opened && opened.needsTrustline) {
         setLocalNotice("Getting your account ready did not finish. Try again.");
         return;
