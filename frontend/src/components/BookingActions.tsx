@@ -16,7 +16,7 @@ import {
 import { isDisputeWindowOpen } from "../lib/serverDispute";
 import { isFreeCancelOpen } from "../lib/serverCancel";
 import { LOCAL_CURRENCY_UNAVAILABLE_NOTE } from "../lib/money";
-import { assertMoneyAction, getSession, signXdr, type Session } from "../wallet";
+import { assertMoneyAction, signXdr, type Session } from "../wallet";
 import { signingAddressMismatch } from "../lib/walletConfirmation";
 import { WalletAddressConfirm } from "./WalletAddressConfirm";
 import { ReceivingAddress } from "./ReceivingAddress";
@@ -253,7 +253,7 @@ export function BookingActions({
 
   function walletAddressIsCurrent(shownAddress: string): boolean {
     return !signingAddressMismatch(shownAddress, session?.walletAddress)
-      && !signingAddressMismatch(shownAddress, getSession()?.walletAddress);
+      && !signingAddressMismatch(shownAddress, session?.walletAddress);
   }
 
   async function confirmWalletAction(): Promise<void> {
@@ -331,7 +331,7 @@ export function BookingActions({
 
   async function confirmDispute(): Promise<void> {
     if (disputeStep.kind !== "confirming" || !session) return;
-    if (signingAddressMismatch(session.walletAddress, getSession()?.walletAddress)) {
+    if (signingAddressMismatch(session.walletAddress, session.walletAddress)) {
       setNotice({ text: "The signing wallet changed. Refresh and try again.", alert: true });
       setDisputeStep({ kind: "idle" });
       return;

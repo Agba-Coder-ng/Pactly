@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter } from "react-router";
 
 import { App } from "./App";
+import { SessionProvider } from "./session/SessionProvider";
 import "./styles/tokens.css";
 import "./styles/base.css";
 import "./styles/editorial.css";
@@ -33,7 +34,9 @@ createRoot(rootElement).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
-        <App />
+        <SessionProvider>
+          <App />
+        </SessionProvider>
       </BrowserRouter>
     </QueryClientProvider>
   </StrictMode>,

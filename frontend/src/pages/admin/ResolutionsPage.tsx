@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { Link } from "react-router";
 import { ScalesIcon } from "@phosphor-icons/react";
 
@@ -10,7 +11,7 @@ import { TryAmount } from "../../components/TryAmount";
 import { shortenStellarId } from "../../lib/stellar";
 import { formatSlotDay, formatSlotTime } from "../../lib/time";
 import { SignInPanel } from "../../components/SignInPanel";
-import { assertMoneyAction, getSession, signOut, signXdr, type Session } from "../../wallet";
+import { assertMoneyAction, signXdr, type Session } from "../../wallet";
 import type { AdminDisputeListItem, DisputeOutcome } from "../../api/types";
 
 const REASON_LABEL: Record<AdminDisputeListItem["reason"], string> = {
@@ -211,7 +212,7 @@ function DisputeRow({
  * than sitting on a dead token.
  */
 export function ResolutionsPage() {
-  const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const { session, setSession, signOut } = useSession();
   const [sessionExpired, setSessionExpired] = useState(false);
 
   const disputesQuery = useAdminDisputes(session);

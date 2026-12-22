@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { Link } from "react-router";
 import { BankIcon, StorefrontIcon } from "@phosphor-icons/react";
 
@@ -17,7 +18,7 @@ import { PageMasthead } from "../../components/PageMasthead";
 import { SignInPanel } from "../../components/SignInPanel";
 import { formatMoney, parseDecimalToSmallestUnit } from "../../lib/money";
 import { formatSlotDay, formatSlotTime } from "../../lib/time";
-import { getSession, signOut, signXdr, type Session } from "../../wallet";
+import { signXdr, type Session } from "../../wallet";
 
 /** Plain words only -- never SEP vocabulary, "trustline", XDR or a raw
  * anchor body (issue #1). */
@@ -52,7 +53,7 @@ function cashOutErrorMessage(error: unknown): string {
 }
 
 export function CashOutPage() {
-  const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const { session, setSession, signOut } = useSession();
   const [amount, setAmount] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; alert?: boolean } | undefined>();

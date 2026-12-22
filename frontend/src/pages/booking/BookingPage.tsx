@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 
@@ -44,15 +45,7 @@ import { formatSlotDay, formatSlotTime, formatSlotWithZone } from "../../lib/tim
 import { signingAddressMismatch } from "../../lib/walletConfirmation";
 import { displayedQuoteIsStale, freshQuote, rememberQuote, type DisplayedQuote } from "../../lib/quoteFreshness";
 import { signInErrorMessage } from "../../components/SignInPanel";
-import {
-  SignInCancelledError,
-  assertMoneyAction,
-  getSession,
-  signIn,
-  signOut,
-  signXdr,
-  type Session,
-} from "../../wallet";
+import { SignInCancelledError, assertMoneyAction, signXdr, type Session } from "../../wallet";
 
 /** A human-readable display phase -- distinct from the ref-based "engine"
  * state below (review follow-up: the engine state -- which contractId is
@@ -126,7 +119,7 @@ export function BookingPage() {
 
   const { data: profile, isLoading: profileLoading, error: profileError } = usePublicProviderProfile(providerId);
 
-  const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const { session, setSession, signOut, signIn } = useSession();
   const [connecting, setConnecting] = useState(false);
   const [holdError, setHoldError] = useState<{ message: string; sameDaySlots?: number[] } | undefined>();
   const [hold, setHold] = useState<HoldSlotResponse | undefined>();
@@ -680,7 +673,7 @@ export function BookingPage() {
 
   function confirmLockWallet(): void {
     if (!lockWalletConfirm || !session) return;
-    const currentSession = getSession();
+    const currentSession = session;
     if (
       signingAddressMismatch(lockWalletConfirm.address, session.walletAddress)
       || signingAddressMismatch(lockWalletConfirm.address, currentSession?.walletAddress)

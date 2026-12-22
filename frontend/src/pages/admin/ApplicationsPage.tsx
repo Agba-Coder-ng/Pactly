@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useSession } from "../../session/SessionProvider";
 import { Link } from "react-router";
 import { StorefrontIcon } from "@phosphor-icons/react";
 
@@ -11,7 +12,7 @@ import { formatSessionFormat } from "../../lib/sessionFormat";
 import { shortenStellarId } from "../../lib/stellar";
 import { SignInPanel } from "../../components/SignInPanel";
 import { useRateLimit } from "../../hooks/useRateLimit";
-import { getSession, signOut, type Session } from "../../wallet";
+import { type Session } from "../../wallet";
 
 const MAX_ADMIN_NOTE = 1000;
 
@@ -197,7 +198,7 @@ function ApplicationRow({
  * an admin (`404 NOT_ADMIN`).
  */
 export function ApplicationsPage() {
-  const [session, setSession] = useState<Session | undefined>(() => getSession());
+  const { session, setSession, signOut } = useSession();
   const [sessionExpired, setSessionExpired] = useState(false);
 
   const applicationsQuery = useAdminApplications(session);

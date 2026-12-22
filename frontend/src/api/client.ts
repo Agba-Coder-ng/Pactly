@@ -36,7 +36,20 @@ function assertionHeaders(assertionToken?: string): HeadersInit | undefined {
   return assertionToken ? { "x-pactly-assertion": assertionToken } : undefined;
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+/** Issue #271: the session provider registers one expiry handler. When a
+ * request answers `401 session_expired`, the handler moves the session to
+ * expired, prompts once for passkey re-confirmation, and the failed
+ * request is retried once with the fresh token. */
+export type SessionExpiryHandler = () => Promise<string | undefined>;
+let sessionExpiryHandler: SessionExpiryHandler | undefined;
+export function registerSessionExpiryHandler(handler: SessionExpiryHandler | undefined): void {
+  sessionExpiryHandler = handler;
+}
+export function isSessionExpiredError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401 && error.code === "session_expired";
+}
+
+async function requestOnce<T>(path: string, init: RequestInit = {}): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`/api${path}`, {
@@ -63,6 +76,21 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (await response.json()) as T;
 }
 
+async function request<T>(
+  path: string,
+  makeInit: (token?: string) => RequestInit,
+  token?: string,
+): Promise<T> {
+  try {
+    return await requestOnce<T>(path, makeInit(token));
+  } catch (error) {
+    if (!token || !isSessionExpiredError(error) || !sessionExpiryHandler) throw error;
+    const freshToken = await sessionExpiryHandler();
+    if (!freshToken || freshToken === token) throw error;
+    return requestOnce<T>(path, makeInit(freshToken));
+  }
+}
+
 export interface ApiRequestOptions {
   /** A fresh passkey-confirmation token (`/auth/assertion/verify`) for a
    * money action build route. */
@@ -70,23 +98,27 @@ export interface ApiRequestOptions {
 }
 
 export function apiGet<T>(path: string, token?: string): Promise<T> {
-  return request<T>(path, { headers: authHeaders(token) });
+  return request<T>(path, (t) => ({ headers: authHeaders(t) }), token);
 }
 
 export function apiPost<T>(path: string, body: unknown, token?: string, options: ApiRequestOptions = {}): Promise<T> {
-  return request<T>(path, {
-    method: "POST",
-    headers: { ...authHeaders(token), ...assertionHeaders(options.assertionToken) },
-    body: JSON.stringify(body),
-  });
+  return request<T>(
+    path,
+    (t) => ({
+      method: "POST",
+      headers: { ...authHeaders(t), ...assertionHeaders(options.assertionToken) },
+      body: JSON.stringify(body),
+    }),
+    token,
+  );
 }
 
 export function apiPut<T>(path: string, body: unknown, token?: string): Promise<T> {
-  return request<T>(path, { method: "PUT", headers: authHeaders(token), body: JSON.stringify(body) });
+  return request<T>(path, (t) => ({ method: "PUT", headers: authHeaders(t), body: JSON.stringify(body) }), token);
 }
 
 export function apiDelete<T>(path: string, token?: string): Promise<T> {
-  return request<T>(path, { method: "DELETE", headers: authHeaders(token) });
+  return request<T>(path, (t) => ({ method: "DELETE", headers: authHeaders(t) }), token);
 }
 
 /** A binary export (e.g. the provider's bookings CSV). Same auth and typed

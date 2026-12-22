@@ -15,7 +15,7 @@ import { Transaction } from "@stellar/stellar-sdk";
 
 import { ApiError, apiPost } from "../api/client";
 
-const SESSION_STORAGE_KEY = "pactly.session";
+export const SESSION_STORAGE_KEY = "pactly.session";
 const NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
 const RPC_URL = "https://soroban-testnet.stellar.org";
 /** Canonical smart-wallet WASM (passkey-kit docs/deployments-2026-09-01.md). */
@@ -96,46 +96,59 @@ function normaliseSignerExpiration(kit: PasskeyKit): void {
   };
 }
 
-export function getSession(): Session | undefined {
+export function parseStoredSession(raw: string | null): Session | undefined {
+  if (!raw) return undefined;
   try {
-    const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) {
-      return undefined;
-    }
     const parsed = JSON.parse(raw) as Partial<Session>;
-    if (typeof parsed.token === "string" && typeof parsed.walletAddress === "string") {
-      // Early kit sessions used the `C…` contract as `sub`. That cannot
-      // SEP-10 or lock — drop it so the next passkey prompt mints the rail.
-      if (parsed.walletAddress.startsWith("C")) {
-        sessionStorage.removeItem(SESSION_STORAGE_KEY);
-        return undefined;
-      }
-      return {
-        token: parsed.token,
-        walletAddress: parsed.walletAddress,
-        passkeyContractId: typeof parsed.passkeyContractId === "string" ? parsed.passkeyContractId : undefined,
-      };
-    }
-    return undefined;
+    if (typeof parsed.token !== "string" || typeof parsed.walletAddress !== "string") return undefined;
+    // Early kit sessions used the `C…` contract as `sub`; drop those.
+    if (parsed.walletAddress.startsWith("C")) return undefined;
+    return {
+      token: parsed.token,
+      walletAddress: parsed.walletAddress,
+      passkeyContractId: typeof parsed.passkeyContractId === "string" ? parsed.passkeyContractId : undefined,
+    };
   } catch {
     return undefined;
   }
 }
 
-function saveSession(session: Session): void {
+/** Issue #271: the session lives in localStorage so sign-in/out in one tab
+ * is reflected in the others via the `storage` event (sessionStorage is
+ * per-tab and cannot sync). Moving the token out of browser storage
+ * entirely is out of scope for #271; this keeps the same storage class.
+ * A legacy sessionStorage value is migrated on first read. Storage may be
+ * unavailable (private browsing): every access is guarded. */
+export function getSession(): Session | undefined {
+  try {
+    const fromLocal = parseStoredSession(localStorage.getItem(SESSION_STORAGE_KEY));
+    if (fromLocal) return fromLocal;
+  } catch { /* unavailable */ }
+  try {
+    const legacy = parseStoredSession(sessionStorage.getItem(SESSION_STORAGE_KEY));
+    if (legacy) saveSession(legacy);
+    return legacy;
+  } catch {
+    return undefined;
+  }
+}
+
+export function saveSession(session: Session): void {
+  try {
+    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+  } catch { /* best-effort */ }
   try {
     sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
-  } catch {
-    // Best-effort.
-  }
+  } catch { /* best-effort */ }
+}
+
+export function clearStoredSession(): void {
+  try { localStorage.removeItem(SESSION_STORAGE_KEY); } catch { /* ignore */ }
+  try { sessionStorage.removeItem(SESSION_STORAGE_KEY); } catch { /* ignore */ }
 }
 
 export function signOut(): void {
-  try {
-    sessionStorage.removeItem(SESSION_STORAGE_KEY);
-  } catch {
-    // ignore
-  }
+  clearStoredSession();
   getKit().disconnect();
 }
 
