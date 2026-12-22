@@ -280,7 +280,7 @@ export async function requirePactlyAuth(c: Context<{ Variables: Variables }>, ne
   } catch (error) {
     if (error instanceof PactlyJwtError) {
       // Check if this was specifically an expired token
-      const cause = (error as Error).cause as Error | undefined;
+      const cause = (error as Error).cause as (Error & { code?: string }) | undefined;
       const isExpired = cause && (cause.name === "JWTExpired" || cause.code === "ERR_JWT_EXPIRED");
       
       if (isExpired) {
@@ -1060,8 +1060,15 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         400,
       );
     }
+    const weekday: unknown = body?.weekday;
+    if (weekday !== undefined && !(typeof weekday === "number" && Number.isInteger(weekday) && weekday >= 0 && weekday <= 6)) {
+      return c.json(
+        { code: "INVALID_SLOTS", message: "weekday must be 0 (Sunday) through 6 (Saturday).", details: { weekday: "invalid" } },
+        400,
+      );
+    }
     try {
-      const profile = await updateProviderAvailability(db, c.get("walletAddress"), slots);
+      const profile = await updateProviderAvailability(db, c.get("walletAddress"), { slots, weekday });
       return c.json(profile);
     } catch (error) {
       if (error instanceof NotAProviderError) {
@@ -1085,10 +1092,12 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         title: text(body?.title),
         bio: text(body?.bio),
         languages: Array.isArray(body?.languages)
-          ? body.languages.filter((l): l is string => typeof l === "string")
+          ? body.languages.filter((l: unknown): l is string => typeof l === "string")
           : [],
         sessionLengthMinutes: int(body?.sessionLengthMinutes),
         location: text(body?.location),
+        ...(body?.noticeText !== undefined ? { noticeText: body.noticeText } : {}),
+        ...(body?.noticeEndDate !== undefined ? { noticeEndDate: body.noticeEndDate } : {}),
       });
       return c.json(profile);
     } catch (error) {

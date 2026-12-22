@@ -206,12 +206,6 @@ const STATEMENTS: readonly string[] = [
     evidence_hash TEXT,
     opened_at INTEGER NOT NULL
   )`,
-  `CREATE TABLE IF NOT EXISTS escrow_contract_deployments (
-    booking_id TEXT NOT NULL,
-    contract_id TEXT NOT NULL,
-    deployed_at INTEGER NOT NULL,
-    PRIMARY KEY (booking_id, contract_id)
-  )`,
   `CREATE TABLE IF NOT EXISTS saved_shops (
     id TEXT PRIMARY KEY,
     client_wallet_address TEXT NOT NULL,
@@ -279,13 +273,6 @@ const STATEMENTS: readonly string[] = [
     note TEXT,
     created_at INTEGER NOT NULL,
     UNIQUE (provider_profile_id, client_wallet_address, date)
-  )`,
-  `CREATE TABLE IF NOT EXISTS escrow_events (
-    id TEXT PRIMARY KEY,
-    booking_id TEXT NOT NULL REFERENCES bookings(id),
-    wallet_address TEXT NOT NULL,
-    type TEXT NOT NULL,
-    created_at INTEGER NOT NULL
   )`,
 ];
 
@@ -561,6 +548,18 @@ export function runMigrations(sqlite: Database): void {
   // copy of them with the client's answers.
   if (!hasColumn(sqlite, "provider_profiles", "intake_questions")) {
     sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN intake_questions TEXT NOT NULL DEFAULT '[]'`);
+  }
+  // Issue #145: declared in CREATE TABLE above, so only a database older than
+  // that column needs it added here.
+  if (!hasColumn(sqlite, "provider_profiles", "intake_answers")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN intake_answers TEXT NOT NULL DEFAULT '[]'`);
+  }
+  // Issue #134: failed passkey sign-in tracking.
+  if (!hasColumn(sqlite, "passkey_credentials", "failed_attempts")) {
+    sqlite.exec(`ALTER TABLE passkey_credentials ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!hasColumn(sqlite, "passkey_credentials", "failures_reset_at")) {
+    sqlite.exec(`ALTER TABLE passkey_credentials ADD COLUMN failures_reset_at INTEGER`);
   }
   if (!hasColumn(sqlite, "bookings", "intake_answers")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN intake_answers TEXT NOT NULL DEFAULT '[]'`);
