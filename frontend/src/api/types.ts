@@ -607,6 +607,12 @@ export interface LocalDepositView {
   sandbox: boolean;
   stale?: boolean;
   reason?: string;
+  amountIn?: string;
+  amountOut?: string;
+  amountFee?: string;
+  amountInAsset?: string;
+  amountOutAsset?: string;
+  amountFeeAsset?: string;
 }
 
 export type OpenLocalDepositResponse = { needsTrustline: true; unsignedXdr: string } | (LocalDepositView & { needsTrustline?: false });

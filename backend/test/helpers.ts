@@ -118,6 +118,9 @@ export interface SeedBookingOptions {
   balanceState?: BalanceState;
   cancelDeadline?: number;
   slotStartsAt?: number;
+  /** `"none"` skips the completed anchor snapshot. A string is stored as
+   * `amount_in`. Omitted, the helper records a completed transfer. */
+  anchorDeposit?: string;
 }
 
 /** 32 lowercase hex characters -- the same shape `chain/client.ts`'s

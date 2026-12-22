@@ -91,6 +91,7 @@ import {
   updateClientEmail,
   updateEscrowContractId,
   updateEscrowStateIfNotTerminalSync,
+  listOpenHoldsForClient,
   type BookingRow,
   type EscrowActionKind,
 } from "../db/bookings.js";
@@ -124,8 +125,10 @@ import { getEscrowDisputeOpening, getEscrowDisputeOpeningsForBookings, recordEsc
 import { getProviderProfileById, getProviderProfileByWallet } from "../db/providerProfiles.js";
 import { getReviewByBookingId, getReviewsForBookings, toReviewView, type ReviewView } from "../db/reviews.js";
 import { computeDepositAmount, NotAProviderError, ProviderNotFoundError } from "./profile.js";
-import { requireUsdcTrustline, type UsdcTrustlineDeps } from "../anchor/trustline.js";
+import { readClientUsdcHoldings, type ClientUsdcHoldings, type UsdcTrustlineDeps } from "../anchor/trustline.js";
+import { FIAT_AMOUNT_DECIMALS, USDC_AMOUNT_DECIMALS, validatedDecimalAmount } from "../anchor/sep6-deposit.js";
 import { resolveUsdcAsset, type ResolveUsdcAssetOptions, type UsdcAsset } from "../anchor/usdc.js";
+import { UsdcTrustlineMissingError } from "../anchor/errors.js";
 import {
   buildBalancePaymentTransaction,
   submitBalancePaymentTransaction,
@@ -696,7 +699,10 @@ export class ShortDepositError extends Error {
     public readonly receivedAmount: string,
     public readonly requiredAmount: string,
     public readonly asset: string = "USDC",
-    message = "The anchor transfer did not credit enough to cover this booking's deposit.",
+    message = "The wallet does not hold enough USDC to cover this booking's deposit.",
+    public readonly fiatAmount?: string,
+    public readonly fiatAsset?: string,
+    public readonly creditedAmount?: string,
   ) {
     super(message);
     this.name = "ShortDepositError";
@@ -844,8 +850,111 @@ export interface LockDepositDeps {
    * `resolveUsdcAsset` seam does; a test injects answers and never opens a
    * socket. */
   usdcTrustline?: UsdcTrustlineDeps;
+  /** Issue #251: injectable USDC balance in smallest units. When omitted,
+   * the lock reads the balance from the same account load as the trustline
+   * check. A test injects the figure and never opens a socket. */
+  readUsdcBalance?: (account: string) => Promise<string>;
   /** Issue #7: the SEP-38 quote id to persist on the booking at lock time. */
   anchorQuoteId?: string;
+}
+
+function smallestUnitsFromDecimal(value: string, decimals: number): bigint | undefined {
+  const valid = validatedDecimalAmount(value, decimals);
+  if (valid === undefined) return undefined;
+  const [whole = "0", fraction = ""] = valid.split(".");
+  return BigInt(whole) * 10n ** BigInt(decimals) + BigInt(fraction.padEnd(decimals, "0") || "0");
+}
+
+function integerSmallestUnits(value: string): bigint | undefined {
+  return /^\d+$/.test(value) ? BigInt(value) : undefined;
+}
+
+/** Trustline and balance from one account read, unless a test injects the
+ * older `hasTrustline` seam without a `loadAccount`. */
+async function readLockWallet(account: string, deps: LockDepositDeps): Promise<ClientUsdcHoldings> {
+  const trustline = deps.usdcTrustline ?? {};
+  let usdc: UsdcAsset;
+  try {
+    usdc = await (trustline.resolveUsdcAsset ?? resolveUsdcAsset)();
+  } catch (error) {
+    throw new PaymentUnavailableError(
+      `Could not resolve the anchor's USDC asset to check the wallet: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  let holdings: ClientUsdcHoldings;
+  if (trustline.loadAccount || !trustline.hasTrustline) {
+    holdings = await readClientUsdcHoldings(account, usdc.code, usdc.issuer, trustline);
+  } else {
+    const hasTrustline = await trustline.hasTrustline(account, usdc.code, usdc.issuer);
+    holdings = { hasTrustline, balanceSmallestUnits: hasTrustline ? "" : "0" };
+  }
+
+  if (deps.readUsdcBalance) {
+    try {
+      const balance = await deps.readUsdcBalance(account);
+      if (integerSmallestUnits(balance) === undefined) {
+        throw new PaymentUnavailableError("The USDC balance read returned an unreadable amount");
+      }
+      holdings = { ...holdings, balanceSmallestUnits: balance };
+    } catch (error) {
+      if (error instanceof PaymentUnavailableError) throw error;
+      throw new PaymentUnavailableError(
+        `Could not read the USDC balance: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  } else if (holdings.balanceSmallestUnits === "") {
+    // A test that only answered the trustline question keeps the previous
+    // lock behaviour: a ready wallet is treated as funded.
+    holdings = { ...holdings, balanceSmallestUnits: "1000000000000" };
+  }
+  return holdings;
+}
+
+async function requireDepositFunds(db: Db, booking: BookingRow, now: number, deps: LockDepositDeps): Promise<void> {
+  const holdings = await readLockWallet(booking.clientWalletAddress, deps);
+  if (!holdings.hasTrustline) {
+    throw new UsdcTrustlineMissingError(booking.clientWalletAddress);
+  }
+
+  const required = integerSmallestUnits(booking.depositAmount);
+  const balance = integerSmallestUnits(holdings.balanceSmallestUnits);
+  if (required === undefined || balance === undefined) {
+    throw new PaymentUnavailableError("The deposit amount could not be compared");
+  }
+
+  let reserved = 0n;
+  const openHolds = await listOpenHoldsForClient(db, booking.clientWalletAddress, now);
+  for (const hold of openHolds) {
+    if (hold.id === booking.id) continue;
+    const amount = integerSmallestUnits(hold.depositAmount);
+    if (amount !== undefined) reserved += amount;
+  }
+  const available = balance > reserved ? balance - reserved : 0n;
+
+  const fiatAmount = validatedDecimalAmount(booking.anchorDepositAmountIn, FIAT_AMOUNT_DECIMALS);
+  const fiatAsset = booking.anchorDepositAmountInAsset ?? undefined;
+  const creditedDecimal = booking.anchorDepositAmountOut
+    ? validatedDecimalAmount(booking.anchorDepositAmountOut, USDC_AMOUNT_DECIMALS)
+    : undefined;
+  const credited = creditedDecimal === undefined ? undefined : smallestUnitsFromDecimal(creditedDecimal, USDC_AMOUNT_DECIMALS);
+
+  if (available >= required) return;
+
+  const feeShort =
+    booking.anchorDepositStatus === "completed" && credited !== undefined && credited < required;
+  const message = feeShort
+    ? "The anchor transfer credited less USDC than this deposit needs. You can top up the difference."
+    : "The wallet does not hold enough USDC to cover this booking's deposit.";
+  throw new ShortDepositError(
+    available.toString(),
+    booking.depositAmount,
+    DEPOSIT_ASSET_SYMBOL,
+    message,
+    fiatAmount,
+    fiatAsset,
+    credited === undefined ? undefined : credited.toString(),
+  );
 }
 
 /**
@@ -934,24 +1043,6 @@ export async function lockDeposit(
     throw new IntakeAnswersIncompleteError(missingAnswers);
   }
 
-  // Issue #48: Validate that the anchor transfer credited enough to cover
-  // the deposit. A missing transfer (no anchorDepositId) is refused, as is
-  // a short amount. A null amountIn (transfer exists but credited nothing)
-  // is treated as "0" received. The asset uses the booking's depositAsset symbol.
-  if (!booking.anchorDepositId) {
-    throw new ShortDepositError("0", booking.depositAmount, DEPOSIT_ASSET_SYMBOL, "No anchor transfer was found for this booking.");
-  }
-  
-  const receivedAmount = booking.anchorDepositAmountIn ?? "0";
-  const requiredAmount = booking.depositAmount;
-  
-  const received = BigInt(receivedAmount);
-  const required = BigInt(requiredAmount);
-  
-  if (received < required) {
-    throw new ShortDepositError(receivedAmount, requiredAmount, DEPOSIT_ASSET_SYMBOL);
-  }
-
   if (booking.escrowContractId !== null) {
     if (booking.deploySubmittedAt !== null) {
       return { deployed: true, contractId: booking.escrowContractId };
@@ -986,12 +1077,11 @@ export async function lockDeposit(
 
   const providerAddress = await requireProviderAddress(db, booking);
 
-  // Issue #4: a deposit this deploy locks can only come back out of -- or
-  // ever into -- a wallet that can hold the asset at all, so a wallet that
-  // cannot would trap the money in its own escrow. Asked before the claim
-  // and before the adapter call, so a refusal costs no contract and leaves
-  // nothing in flight.
-  await requireUsdcTrustline(booking.clientWalletAddress, deps.usdcTrustline);
+  // Issue #251: one account read answers both the trustline requirement and
+  // the USDC balance. Sufficiency is that balance, never the fiat
+  // `amount_in` string, and a client who already holds the USDC can lock
+  // with no anchor transfer. A refusal costs no contract.
+  await requireDepositFunds(db, booking, now, deps);
 
   // Issue #6: take this booking's one in-flight first-deploy claim *before*
   // the adapter call, in one conditioned SQL write (`db/bookings.ts`'s

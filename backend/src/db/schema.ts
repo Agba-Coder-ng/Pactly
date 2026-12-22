@@ -500,6 +500,13 @@ export const bookings = sqliteTable("bookings", {
   /** The amount the sandbox simulate endpoint should replay (the TRY the
    * client is meant to send), captured from the open/poll response. */
   anchorDepositAmountIn: text("anchor_deposit_amount_in"),
+  /** SEP-6 `amount_out`: USDC the anchor credited, as a decimal string. */
+  anchorDepositAmountOut: text("anchor_deposit_amount_out"),
+  /** SEP-6 `amount_fee`, as a decimal string. */
+  anchorDepositAmountFee: text("anchor_deposit_amount_fee"),
+  anchorDepositAmountInAsset: text("anchor_deposit_amount_in_asset"),
+  anchorDepositAmountOutAsset: text("anchor_deposit_amount_out_asset"),
+  anchorDepositAmountFeeAsset: text("anchor_deposit_amount_fee_asset"),
   /** UTC epoch seconds -- last successful poll (or open). */
   anchorDepositUpdatedAt: integer("anchor_deposit_updated_at"),
   /** Hash of the unsigned change-trust XDR built when the wallet had no
