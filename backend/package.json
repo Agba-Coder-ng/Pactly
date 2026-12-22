@@ -13,7 +13,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
     "seed:demo": "tsx src/seed/demo.ts",
-    "demo:reset": "tsx src/seed/reset.ts"
+    "demo:reset": "tsx src/seed/reset.ts",
+    "db:backup": "tsx src/db/maintenanceCli.ts backup",
+    "db:check": "tsx src/db/maintenanceCli.ts check",
+    "db:restore": "tsx src/db/maintenanceCli.ts restore"
   },
   "dependencies": {
     "@hono/node-server": "2.1.1",

@@ -16,9 +16,14 @@ import type { Db } from "./db/client.js";
 import { expireHolds } from "./services/booking.js";
 import { realListEscrows, runReconcilerOnce } from "./escrow/trustless-work/reconciler.js";
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
+import type BetterSqlite3 from "better-sqlite3";
+import { checkIntegrity, IntegrityCheckError, writeRotatingBackup } from "./db/maintenance.js";
 
 const RECONCILER_INTERVAL_MS = 15_000;
 const HOLD_EXPIRY_INTERVAL_MS = 30_000;
+const BACKUP_INTERVAL_MS = 60 * 60_000;
+const BACKUP_KEEP = 24;
+const INTEGRITY_INTERVAL_MS = 6 * 60 * 60_000;
 
 function defaultLog(message: string): void {
   console.error(message);
@@ -67,6 +72,33 @@ export interface StartRunnerOptions {
    * row needs this to actually match that row's own platform/disputeResolver/
    * admin roles. */
   reconcilerPlatformAddress?: string;
+  maintenance?: RunnerMaintenanceOptions;
+}
+
+/** Issue #263: the database upkeep ticks. Omitted entirely in tests that
+ * only exercise the reconciler/hold-expiry ticks. */
+export interface RunnerMaintenanceOptions {
+  /** The raw handle of the database `db` wraps -- backups read through it. */
+  sqlite: BetterSqlite3.Database;
+  /** Where rotating backups go; empty or absent turns the backup tick off. */
+  backupDir?: string;
+  backupIntervalMs?: number;
+  backupKeep?: number;
+  integrityIntervalMs?: number;
+  /** Called when a scheduled integrity check fails. Defaults to logging a
+   * clear message and exiting the process: serving from a damaged file
+   * would only spread the damage into new writes and backups. */
+  onIntegrityFailure?: (error: IntegrityCheckError) => void;
+}
+
+function defaultIntegrityFailure(log: (message: string) => void): (error: IntegrityCheckError) => void {
+  return (error) => {
+    log(
+      `[runner] ${error.message}. Stopping the server: restore the newest good backup with ` +
+        "`npm run -w backend db:restore -- <backup file>` before starting it again.",
+    );
+    process.exit(1);
+  };
 }
 
 export interface RunnerHandle {
@@ -140,14 +172,63 @@ export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHan
     holdExpiryTimer.unref?.();
   }
 
+  const maintenance = options.maintenance;
+  let backupTimer: NodeJS.Timeout | undefined;
+  let integrityTimer: NodeJS.Timeout | undefined;
+
+  function scheduleBackup(): void {
+    if (stopped || !maintenance?.backupDir) return;
+    const directory = maintenance.backupDir;
+    backupTimer = setTimeout(async () => {
+      await runTickIsolated(
+        "backup",
+        async () => {
+          const { path, pruned } = await writeRotatingBackup(maintenance.sqlite, directory, maintenance.backupKeep ?? BACKUP_KEEP);
+          log(`[runner] backup written to ${path}${pruned.length > 0 ? `; pruned ${pruned.length} old backup(s)` : ""}`);
+        },
+        log,
+      );
+      scheduleBackup();
+    }, maintenance.backupIntervalMs ?? BACKUP_INTERVAL_MS);
+    backupTimer.unref?.();
+  }
+
+  function scheduleIntegrityCheck(): void {
+    if (stopped || !maintenance) return;
+    const onFailure = maintenance.onIntegrityFailure ?? defaultIntegrityFailure(log);
+    integrityTimer = setTimeout(async () => {
+      await runTickIsolated(
+        "integrity-check",
+        async () => {
+          try {
+            checkIntegrity(maintenance.sqlite);
+          } catch (error) {
+            if (error instanceof IntegrityCheckError) {
+              onFailure(error);
+              return;
+            }
+            throw error;
+          }
+        },
+        log,
+      );
+      scheduleIntegrityCheck();
+    }, maintenance.integrityIntervalMs ?? INTEGRITY_INTERVAL_MS);
+    integrityTimer.unref?.();
+  }
+
   scheduleReconciler();
   scheduleHoldExpiry();
+  scheduleBackup();
+  scheduleIntegrityCheck();
 
   return {
     stop: () => {
       stopped = true;
       if (reconcilerTimer) clearTimeout(reconcilerTimer);
       if (holdExpiryTimer) clearTimeout(holdExpiryTimer);
+      if (backupTimer) clearTimeout(backupTimer);
+      if (integrityTimer) clearTimeout(integrityTimer);
     },
   };
 }

@@ -59,7 +59,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
   try {
     await restoreDatabase(databasePath);
-    const database = openDatabase(databasePath);
+    // A single-file throwaway copy: no write-ahead log (issue #263), so the
+    // upload below reads every committed change from this one file.
+    const database = openDatabase(databasePath, { ephemeral: true });
     try {
       if ((await listCategories(database.db)).length === 0) {
         await seedDemoData(database.db, "[vercel]");
