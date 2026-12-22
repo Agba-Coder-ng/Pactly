@@ -247,6 +247,14 @@
                   },
                   {
                     "key": {
+                      "symbol": "appointment_at"
+                    },
+                    "val": {
+                      "u64": "0"
+                    }
+                  },
+                  {
+                    "key": {
                       "symbol": "cancel_deadline"
                     },
                     "val": {
@@ -267,6 +275,14 @@
                     },
                     "val": {
                       "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4"
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "reschedule_count"
+                    },
+                    "val": {
+                      "u32": 0
                     }
                   },
                   {

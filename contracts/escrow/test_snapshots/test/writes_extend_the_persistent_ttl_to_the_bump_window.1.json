@@ -55,7 +55,7 @@
                     "symbol": "Booking"
                   },
                   {
-                    "bytes": "c109c5a62e961d4eb4a57e3164f4abc8"
+                    "bytes": "35f1a1d0287f4d5c16480aecd60aa9c1"
                   }
                 ]
               },
@@ -68,6 +68,14 @@
                     },
                     "val": {
                       "i128": "1"
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "appointment_at"
+                    },
+                    "val": {
+                      "u64": "0"
                     }
                   },
                   {
@@ -92,6 +100,14 @@
                     },
                     "val": {
                       "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "reschedule_count"
+                    },
+                    "val": {
+                      "u32": 0
                     }
                   },
                   {

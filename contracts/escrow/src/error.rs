@@ -32,4 +32,15 @@ pub enum Error {
     /// A timing refusal, not an illegal state: the same call becomes legal once
     /// the booking's `cancel_deadline` has passed.
     TooEarly = 9,
+    /// A reschedule was attempted after the booking's current `cancel_deadline`.
+    /// The free-cancellation window is the only time a locked booking may move.
+    ///
+    /// Numbered from 16 so it cannot collide with the Stellar Asset Contract's
+    /// builtin codes (1–15). Code 10 is the token's `BalanceError`; mapping it
+    /// here would turn an underfunded `create_booking` into a reschedule error.
+    DeadlinePassed = 16,
+    /// The booking has already been rescheduled as many times as the contract
+    /// allows. Distinct from [`Self::InvalidState`]: the booking is still
+    /// `Locked`, it simply cannot move again.
+    RescheduleLimitReached = 17,
 }

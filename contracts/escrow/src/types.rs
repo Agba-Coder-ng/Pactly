@@ -43,6 +43,12 @@ pub struct Booking {
     pub amount: i128,
     /// UTC epoch seconds; before it the client may cancel for a refund.
     pub cancel_deadline: u64,
+    /// UTC epoch seconds of the booked session. Zero until a reschedule
+    /// records one: `create_booking` still takes only `cancel_deadline`, so
+    /// an unmoved booking keeps the original no-show rule.
+    pub appointment_at: u64,
+    /// How many times this booking has been moved through `reschedule`.
+    pub reschedule_count: u32,
     /// Current state of the deposit.
     pub state: BookingState,
 }

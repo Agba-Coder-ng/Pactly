@@ -18,7 +18,7 @@ export class ChainConfigError extends Error {
 
 /**
  * One-to-one with `contracts/escrow/src/error.rs`'s `Error` enum. Discriminant
- * numbers are the contract's own (1-9) and must never be renumbered, since
+ * numbers are the contract's own and must never be renumbered, since
  * `error.rs`'s own doc comment makes the same promise on the Rust side.
  */
 export const CONTRACT_ERROR_CONDITIONS = [
@@ -31,6 +31,8 @@ export const CONTRACT_ERROR_CONDITIONS = [
   "InvalidDeadline",
   "InvalidParties",
   "TooEarly",
+  "DeadlinePassed",
+  "RescheduleLimitReached",
 ] as const;
 
 export type ContractErrorCondition = (typeof CONTRACT_ERROR_CONDITIONS)[number];
@@ -45,6 +47,8 @@ const CONTRACT_ERROR_BY_CODE: Readonly<Record<number, ContractErrorCondition>> =
   7: "InvalidDeadline",
   8: "InvalidParties",
   9: "TooEarly",
+  16: "DeadlinePassed",
+  17: "RescheduleLimitReached",
 };
 
 /** The condition named in plain language, for the error message a caller
@@ -62,10 +66,12 @@ const CONTRACT_ERROR_DESCRIPTIONS: Readonly<Record<ContractErrorCondition, strin
   // professional == client, or professional == the escrow contract itself.
   InvalidParties: "the professional and the client must be different accounts",
   TooEarly: "the free-cancellation window has not closed yet",
+  DeadlinePassed: "the booking's current cancellation deadline has already passed",
+  RescheduleLimitReached: "the booking has already been rescheduled as many times as the contract allows",
 };
 
 /** A contract call the chain itself refused -- `.condition` names exactly
- * which of the nine conditions in `error.rs`, so a caller can branch on it
+ * which of the conditions in `error.rs`, so a caller can branch on it
  * without parsing `.message`. */
 export class ChainContractError extends Error {
   constructor(public readonly condition: ContractErrorCondition) {

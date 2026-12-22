@@ -42,6 +42,12 @@ const SETTLEMENT_MARGIN_SECONDS: u64 = 30 * 86_400;
 const MAX_DEADLINE_AHEAD_SECONDS: u64 =
     storage::BUMP_LEDGERS as u64 * LEDGER_CLOSE_SECONDS - SETTLEMENT_MARGIN_SECONDS;
 
+/// How many times a locked booking may move through [`EscrowContract::reschedule`].
+///
+/// A cap keeps a booking from being rolled forward forever while the deposit
+/// stays locked, and it bounds how often both parties have to re-sign.
+pub const MAX_RESCHEDULES: u32 = 3;
+
 #[contract]
 pub struct EscrowContract;
 
@@ -150,6 +156,11 @@ impl EscrowContract {
                 token,
                 amount,
                 cancel_deadline,
+                // `create_booking` does not take an appointment time yet; zero
+                // means "not recorded", and `claim_no_show` then keeps the
+                // original `cancel_deadline` rule.
+                appointment_at: 0,
+                reschedule_count: 0,
                 state: BookingState::Locked,
             },
         );
@@ -322,10 +333,18 @@ impl EscrowContract {
             return Err(Error::InvalidState);
         }
 
-        // Mirror of `cancel_by_client`'s comparison, so the two can never both
-        // be legal on the same second: while the client may still cancel for
-        // free, the professional may not claim.
-        if env.ledger().timestamp() <= booking.cancel_deadline {
+        // An unmoved booking has no recorded appointment (`appointment_at` is
+        // zero), so the claim still opens the second after `cancel_deadline` —
+        // the mirror of `cancel_by_client`. After a reschedule the appointment
+        // is stored, and a no-show may not be claimed until that new time has
+        // passed: moving the slot a week later must not leave the professional
+        // able to claim at the old deadline.
+        let claim_after = if booking.appointment_at > 0 {
+            booking.appointment_at
+        } else {
+            booking.cancel_deadline
+        };
+        if env.ledger().timestamp() <= claim_after {
             return Err(Error::TooEarly);
         }
 
@@ -335,6 +354,87 @@ impl EscrowContract {
 
         Ok(())
     }
+
+    /// Move a locked booking to a new cancellation deadline and appointment.
+    ///
+    /// Requires the authorization of **both** parties recorded on the booking:
+    /// a new time is a joint decision, so neither the client, the professional
+    /// nor the platform's own key can move it alone. Amount, token and parties
+    /// are not arguments and cannot change through this entry.
+    ///
+    /// Accepted only while the booking is [`BookingState::Locked`] and the
+    /// current `cancel_deadline` has not passed (`now <= cancel_deadline`, the
+    /// same boundary second `cancel_by_client` still treats as inside the
+    /// window). The new timestamps pass the same window `create_booking`
+    /// applies to a deadline — strictly in the future, and no further out than
+    /// a stored record's settleable lifetime — and `new_appointment_at` must
+    /// sit strictly after `new_cancel_deadline`.
+    ///
+    /// A booking may move at most [`MAX_RESCHEDULES`] times. The write goes
+    /// through [`storage::set_booking`], which bumps the entry's TTL so the
+    /// new deadline stays inside the live window.
+    ///
+    /// [`Error::BookingNotFound`] for an unknown id, [`Error::InvalidState`]
+    /// for a booking that is no longer `Locked`, [`Error::DeadlinePassed`]
+    /// once the current window has closed, [`Error::RescheduleLimitReached`]
+    /// at the cap, and [`Error::InvalidDeadline`] for timestamps the contract
+    /// would also reject on create.
+    pub fn reschedule(
+        env: Env,
+        booking_id: BookingId,
+        new_cancel_deadline: u64,
+        new_appointment_at: u64,
+    ) -> Result<(), Error> {
+        let mut booking = storage::get_booking(&env, &booking_id)?;
+
+        booking.client.require_auth();
+        booking.professional.require_auth();
+
+        if booking.state != BookingState::Locked {
+            return Err(Error::InvalidState);
+        }
+
+        let now = env.ledger().timestamp();
+        if now > booking.cancel_deadline {
+            return Err(Error::DeadlinePassed);
+        }
+
+        if booking.reschedule_count >= MAX_RESCHEDULES {
+            return Err(Error::RescheduleLimitReached);
+        }
+
+        if !timestamp_is_inside_live_window(now, new_cancel_deadline)
+            || !timestamp_is_inside_live_window(now, new_appointment_at)
+            || new_appointment_at <= new_cancel_deadline
+        {
+            return Err(Error::InvalidDeadline);
+        }
+
+        let old_cancel_deadline = booking.cancel_deadline;
+        let old_appointment_at = booking.appointment_at;
+
+        booking.cancel_deadline = new_cancel_deadline;
+        booking.appointment_at = new_appointment_at;
+        booking.reschedule_count += 1;
+        storage::set_booking(&env, &booking_id, &booking);
+
+        events::Rescheduled {
+            booking_id,
+            old_cancel_deadline,
+            new_cancel_deadline,
+            old_appointment_at,
+            new_appointment_at,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+}
+
+/// Whether `timestamp` is strictly in the future and inside the TTL-derived
+/// bound `create_booking` already applies to `cancel_deadline`.
+fn timestamp_is_inside_live_window(now: u64, timestamp: u64) -> bool {
+    timestamp > now && timestamp <= now.saturating_add(MAX_DEADLINE_AHEAD_SECONDS)
 }
 
 /// Which side of a booking a settlement pays out to.
