@@ -190,6 +190,18 @@ export interface Config {
    * (which overwrites that header) and off elsewhere, where a client could
    * set it to anything. */
   trustProxy: boolean;
+  /** Per-call Trustless Work timeout. */
+  trustlessWorkTimeoutMs: number;
+  /** Extra attempts after the first for an idempotent Trustless Work read. */
+  trustlessWorkReadRetries: number;
+  /** Consecutive availability failures that open the breaker. */
+  trustlessWorkBreakerThreshold: number;
+  /** How long the breaker stays open before a single probe. */
+  trustlessWorkBreakerOpenMs: number;
+  /** Serverless reconcile is skipped when one completed within this window. */
+  trustlessWorkReconcileMinIntervalMs: number;
+  /** Maximum `listEscrows` pages followed in one reconcile pass. */
+  trustlessWorkListMaxPages: number;
 }
 
 function loadConfig(): Config {
@@ -217,6 +229,12 @@ function loadConfig(): Config {
     rateLimitDiscoveryMax: optionalPositiveInt("PACTLY_RATE_LIMIT_DISCOVERY_MAX", 120),
     rateLimitBookingMax: optionalPositiveInt("PACTLY_RATE_LIMIT_BOOKING_MAX", 300),
     trustProxy: optionalBoolean("PACTLY_TRUST_PROXY", process.env.VERCEL === "1"),
+    trustlessWorkTimeoutMs: optionalPositiveInt("TRUSTLESS_WORK_TIMEOUT_MS", 10_000),
+    trustlessWorkReadRetries: optionalPositiveInt("TRUSTLESS_WORK_READ_RETRIES", 2),
+    trustlessWorkBreakerThreshold: optionalPositiveInt("TRUSTLESS_WORK_BREAKER_THRESHOLD", 5),
+    trustlessWorkBreakerOpenMs: optionalPositiveInt("TRUSTLESS_WORK_BREAKER_OPEN_MS", 30_000),
+    trustlessWorkReconcileMinIntervalMs: optionalPositiveInt("TRUSTLESS_WORK_RECONCILE_MIN_INTERVAL_MS", 15_000),
+    trustlessWorkListMaxPages: optionalPositiveInt("TRUSTLESS_WORK_LIST_MAX_PAGES", 10),
   };
 }
 

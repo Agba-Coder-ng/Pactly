@@ -15,6 +15,7 @@ import { config } from "./config.js";
 import type { Db } from "./db/client.js";
 import { expireHolds } from "./services/booking.js";
 import { realListEscrows, runReconcilerOnce } from "./escrow/trustless-work/reconciler.js";
+import { bindTrustlessWorkCircuit, isTrustlessWorkCircuitBlocking, markReconcileCompleted } from "./escrow/trustless-work/circuit.js";
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
 const RECONCILER_INTERVAL_MS = 15_000;
@@ -67,6 +68,10 @@ export interface StartRunnerOptions {
    * row needs this to actually match that row's own platform/disputeResolver/
    * admin roles. */
   reconcilerPlatformAddress?: string;
+  /** When set, reconcile only this booking instead of every open booking. */
+  bookingId?: string;
+  /** Skip the Trustless Work reconcile (breaker open, or min interval). */
+  skipReconcile?: boolean;
 }
 
 export interface RunnerHandle {
@@ -80,6 +85,7 @@ export interface RunnerHandle {
  * failure) has finished.
  */
 export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHandle {
+  bindTrustlessWorkCircuit(db);
   const log = options.log ?? defaultLog;
   const reconcilerIntervalMs = options.reconcilerIntervalMs ?? RECONCILER_INTERVAL_MS;
   const holdExpiryIntervalMs = options.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS;
@@ -159,6 +165,7 @@ export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHan
  * long-lived process would.
  */
 export async function runRunnerTicksOnce(db: Db, options: StartRunnerOptions = {}): Promise<void> {
+  bindTrustlessWorkCircuit(db);
   const log = options.log ?? defaultLog;
   const trustlessWorkConfigComplete = options.reconcilerConfigComplete ?? defaultTrustlessWorkConfigComplete;
   const listEscrows = options.listEscrows ?? realListEscrows();
@@ -169,7 +176,15 @@ export async function runRunnerTicksOnce(db: Db, options: StartRunnerOptions = {
     },
     log,
   );
+  if (options.skipReconcile) {
+    log("[runner] reconciler tick skipped: circuit open or reconcile completed within the minimum interval");
+    return;
+  }
   if (!trustlessWorkConfigComplete()) {
+    return;
+  }
+  if (await isTrustlessWorkCircuitBlocking()) {
+    log("[runner] reconciler tick skipped: Trustless Work circuit is open");
     return;
   }
   await runTickIsolated(
@@ -179,8 +194,10 @@ export async function runRunnerTicksOnce(db: Db, options: StartRunnerOptions = {
         db,
         listEscrows,
         log,
+        ...(options.bookingId !== undefined ? { bookingId: options.bookingId } : {}),
         ...(options.reconcilerPlatformAddress !== undefined ? { platformAddress: options.reconcilerPlatformAddress } : {}),
       });
+      await markReconcileCompleted();
     },
     log,
   );

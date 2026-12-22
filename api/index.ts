@@ -17,6 +17,8 @@ import { createApp } from "../backend/src/app.js";
 import { closeDatabase, openDatabase } from "../backend/src/db/client.js";
 import { listCategories } from "../backend/src/db/categories.js";
 import { runRunnerTicksOnce } from "../backend/src/runner.js";
+import { decideServerlessReconcile } from "../backend/src/escrow/trustless-work/serverlessReconcile.js";
+import { bindTrustlessWorkCircuit } from "../backend/src/escrow/trustless-work/circuit.js";
 import { seedDemoData } from "../backend/src/seed/demoData.js";
 
 export const config = {
@@ -64,12 +66,17 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       if ((await listCategories(database.db)).length === 0) {
         await seedDemoData(database.db, "[vercel]");
       }
+      bindTrustlessWorkCircuit(database.db);
       const root = new Hono();
       root.route("/api", createApp(database.db));
       const listen = getRequestListener(async (request) => {
         const url = new URL(request.url);
         if (url.pathname.includes("/bookings") || url.pathname === "/api/health") {
-          await runRunnerTicksOnce(database.db);
+          const decision = await decideServerlessReconcile(database.db, url.pathname);
+          await runRunnerTicksOnce(database.db, {
+            bookingId: decision.bookingId,
+            skipReconcile: !decision.runReconcile,
+          });
         }
         return root.fetch(request);
       });

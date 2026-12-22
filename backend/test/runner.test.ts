@@ -12,7 +12,9 @@ import { randomBytes } from "node:crypto";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import type { EscrowSummary, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
-import { startRunner } from "../src/runner.js";
+import { runRunnerTicksOnce, startRunner } from "../src/runner.js";
+import { configureTrustlessWorkCircuit, resetTrustlessWorkCircuit } from "../src/escrow/trustless-work/circuit.js";
+import { saveCircuitRecord } from "../src/db/trustlessWorkCircuit.js";
 import { getBookingById, updateEscrowContractId } from "../src/db/bookings.js";
 import { closeDatabase, openTestDatabase, seedBooking, seedProviderProfile } from "./helpers.js";
 
@@ -197,6 +199,40 @@ test("a reconciler tick whose injected listEscrows throws is logged, and the hol
     );
     assert.ok(logs.every((message) => !message.includes("hold-expiry tick failed")));
   } finally {
+    closeDatabase(result);
+  }
+});
+
+test("runRunnerTicksOnce skips the reconciler when the circuit is open", async () => {
+  resetTrustlessWorkCircuit();
+  const result = openTestDatabase();
+  try {
+    const providerProfileId = await seedProviderProfile(result);
+    const bookingId = await seedBooking(result, { providerProfileId });
+    await updateEscrowContractId(result.db, bookingId, fakeContractId());
+    configureTrustlessWorkCircuit({ db: result.db, failureThreshold: 1, openMs: 60_000 });
+    await saveCircuitRecord(result.db, {
+      state: "open",
+      consecutiveFailures: 5,
+      openedAtMs: Date.now(),
+      probeInFlight: false,
+      lastReconcileAtMs: null,
+    });
+
+    let listed = false;
+    const logs: string[] = [];
+    await runRunnerTicksOnce(result.db, {
+      log: (message) => logs.push(message),
+      reconcilerConfigComplete: () => true,
+      listEscrows: async () => {
+        listed = true;
+        return { data: [], hasMore: false, nextCursor: null };
+      },
+    });
+    assert.equal(listed, false, "an open breaker must skip the Trustless Work list call");
+    assert.ok(logs.some((message) => message.includes("circuit is open")));
+  } finally {
+    resetTrustlessWorkCircuit();
     closeDatabase(result);
   }
 });
