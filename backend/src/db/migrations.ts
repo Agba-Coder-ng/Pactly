@@ -182,6 +182,21 @@ const STATEMENTS: readonly string[] = [
     processed_at INTEGER NOT NULL,
     PRIMARY KEY (contract_id, lifecycle_action)
   )`,
+  // Issue #264: background job leases and history (see schema.ts).
+  `CREATE TABLE IF NOT EXISTS jobs (
+    name TEXT PRIMARY KEY,
+    lease_owner TEXT,
+    lease_expires_at INTEGER,
+    next_run_at INTEGER,
+    last_started_at INTEGER,
+    last_finished_at INTEGER,
+    last_succeeded_at INTEGER,
+    last_duration_ms INTEGER,
+    last_error TEXT,
+    last_error_at INTEGER,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    run_count INTEGER NOT NULL DEFAULT 0
+  )`,
   `CREATE TABLE IF NOT EXISTS escrow_reconciler_watermarks (
     contract_id TEXT PRIMARY KEY,
     last_ledger_seq TEXT NOT NULL,
