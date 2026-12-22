@@ -2299,6 +2299,9 @@ export interface BookingView {
   /** UTC epoch seconds of the booking's last successful chain reconcile,
    * or `null` when no successful chain read has completed yet. */
   lastReconciledAt: number | null;
+  /** `true` when the booking's contract entry is archived: the deposit is
+   * still held, but the entry is temporarily unreadable until it is restored. */
+  entryArchived: boolean;
   provider: BookingProviderSummary;
   /** Story 3.7: the on-chain transaction hash once the balance was paid
    * through Pactly (`null` otherwise -- unpaid, or paid in cash, which has
@@ -2490,6 +2493,7 @@ export async function getBookingView(
     cancelDeadline: booking.cancelDeadline,
     serverTime: now,
     lastReconciledAt: booking.escrowReconciledAt,
+    entryArchived: booking.escrowEntryArchived,
     provider: profile
       ? { id: profile.id, displayName: profile.displayName, title: profile.title }
       : { id: booking.providerProfileId, displayName: "", title: "" },

@@ -19,6 +19,7 @@ import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/esc
 
 const RECONCILER_INTERVAL_MS = 15_000;
 const HOLD_EXPIRY_INTERVAL_MS = 30_000;
+const TTL_KEEPER_INTERVAL_MS = 60_000;
 
 function defaultLog(message: string): void {
   console.error(message);
@@ -67,6 +68,10 @@ export interface StartRunnerOptions {
    * row needs this to actually match that row's own platform/disputeResolver/
    * admin roles. */
   reconcilerPlatformAddress?: string;
+  ttlKeeperIntervalMs?: number;
+  /** Overrides the skip check. Defaults to native provider + ops secret + contract id. */
+  ttlKeeperEnabled?: () => boolean;
+  runTtlKeeper?: () => Promise<void>;
 }
 
 export interface RunnerHandle {
@@ -83,13 +88,21 @@ export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHan
   const log = options.log ?? defaultLog;
   const reconcilerIntervalMs = options.reconcilerIntervalMs ?? RECONCILER_INTERVAL_MS;
   const holdExpiryIntervalMs = options.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS;
+  const ttlKeeperIntervalMs = options.ttlKeeperIntervalMs ?? TTL_KEEPER_INTERVAL_MS;
   const trustlessWorkConfigComplete = options.reconcilerConfigComplete ?? defaultTrustlessWorkConfigComplete;
   const listEscrows = options.listEscrows ?? realListEscrows();
 
   let stopped = false;
   let reconcilerTimer: NodeJS.Timeout | undefined;
   let holdExpiryTimer: NodeJS.Timeout | undefined;
+  let ttlKeeperTimer: NodeJS.Timeout | undefined;
   let warnedConfigIncomplete = false;
+  let warnedTtlKeeperSkipped = false;
+
+  function ttlKeeperReady(): boolean {
+    if (options.ttlKeeperEnabled) return options.ttlKeeperEnabled();
+    return config.escrowProvider === "native" && Boolean(config.escrowOpsSecret && config.escrowContractId);
+  }
 
   function scheduleReconciler(): void {
     if (stopped) return;
@@ -140,14 +153,57 @@ export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHan
     holdExpiryTimer.unref?.();
   }
 
+  function scheduleTtlKeeper(): void {
+    if (stopped) return;
+    ttlKeeperTimer = setTimeout(async () => {
+      await runTickIsolated(
+        "ttl-keeper",
+        async () => {
+          if (!ttlKeeperReady()) {
+            if (!warnedTtlKeeperSkipped) {
+              log(
+                "[runner] ttl-keeper tick skipped: native adapter is not selected or operations account is not configured",
+              );
+              warnedTtlKeeperSkipped = true;
+            }
+            return;
+          }
+          warnedTtlKeeperSkipped = false;
+          if (options.runTtlKeeper) {
+            await options.runTtlKeeper();
+            return;
+          }
+          const { runTtlKeeperOnce } = await import("./chain/ttl-keeper.js");
+          const live = await import("./chain/ttl-keeper-live.js");
+          await runTtlKeeperOnce({
+            db,
+            readEntries: live.liveReadEntries(config.escrowContractId),
+            restoreEntry: live.liveRestoreEntry(config.escrowContractId),
+            extendBooking: live.liveExtendBooking(config.escrowContractId),
+            extendInstance: live.liveExtendInstance(config.escrowContractId),
+            marginLedgers: config.ttlMarginLedgers,
+            batchSize: config.ttlBatchSize,
+            ceiling: config.ttlTickCeiling,
+            log,
+          });
+        },
+        log,
+      );
+      scheduleTtlKeeper();
+    }, ttlKeeperIntervalMs);
+    ttlKeeperTimer.unref?.();
+  }
+
   scheduleReconciler();
   scheduleHoldExpiry();
+  scheduleTtlKeeper();
 
   return {
     stop: () => {
       stopped = true;
       if (reconcilerTimer) clearTimeout(reconcilerTimer);
       if (holdExpiryTimer) clearTimeout(holdExpiryTimer);
+      if (ttlKeeperTimer) clearTimeout(ttlKeeperTimer);
     },
   };
 }
@@ -169,17 +225,46 @@ export async function runRunnerTicksOnce(db: Db, options: StartRunnerOptions = {
     },
     log,
   );
-  if (!trustlessWorkConfigComplete()) {
+  if (trustlessWorkConfigComplete()) {
+    await runTickIsolated(
+      "reconciler",
+      async () => {
+        await runReconcilerOnce({
+          db,
+          listEscrows,
+          log,
+          ...(options.reconcilerPlatformAddress !== undefined ? { platformAddress: options.reconcilerPlatformAddress } : {}),
+        });
+      },
+      log,
+    );
+  }
+  const ttlReady = options.ttlKeeperEnabled
+    ? options.ttlKeeperEnabled()
+    : config.escrowProvider === "native" && Boolean(config.escrowOpsSecret && config.escrowContractId);
+  if (!ttlReady) {
+    log("[runner] ttl-keeper tick skipped: native adapter is not selected or operations account is not configured");
     return;
   }
   await runTickIsolated(
-    "reconciler",
+    "ttl-keeper",
     async () => {
-      await runReconcilerOnce({
+      if (options.runTtlKeeper) {
+        await options.runTtlKeeper();
+        return;
+      }
+      const { runTtlKeeperOnce } = await import("./chain/ttl-keeper.js");
+      const live = await import("./chain/ttl-keeper-live.js");
+      await runTtlKeeperOnce({
         db,
-        listEscrows,
+        readEntries: live.liveReadEntries(config.escrowContractId),
+        restoreEntry: live.liveRestoreEntry(config.escrowContractId),
+        extendBooking: live.liveExtendBooking(config.escrowContractId),
+        extendInstance: live.liveExtendInstance(config.escrowContractId),
+        marginLedgers: config.ttlMarginLedgers,
+        batchSize: config.ttlBatchSize,
+        ceiling: config.ttlTickCeiling,
         log,
-        ...(options.reconcilerPlatformAddress !== undefined ? { platformAddress: options.reconcilerPlatformAddress } : {}),
       });
     },
     log,

@@ -200,3 +200,50 @@ test("a reconciler tick whose injected listEscrows throws is logged, and the hol
     closeDatabase(result);
   }
 });
+
+test("the ttl-keeper tick is skipped with one log line when the native adapter or operations account is missing", async () => {
+  const result = openTestDatabase();
+  try {
+    const logs: string[] = [];
+    let ran = 0;
+    const handle = startRunner(result.db, {
+      log: (message) => logs.push(message),
+      reconcilerIntervalMs: 10_000_000,
+      holdExpiryIntervalMs: 10_000_000,
+      ttlKeeperIntervalMs: 5,
+      ttlKeeperEnabled: () => false,
+      runTtlKeeper: async () => {
+        ran += 1;
+      },
+    });
+    await waitFor(() => logs.some((message) => message.includes("ttl-keeper tick skipped")), 1000);
+    await waitFor(() => logs.filter((message) => message.includes("ttl-keeper tick skipped")).length >= 1, 1000);
+    handle.stop();
+    assert.equal(ran, 0);
+    assert.equal(logs.filter((message) => message.includes("ttl-keeper tick skipped")).length, 1);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("the ttl-keeper tick runs when the native adapter and operations account are configured", async () => {
+  const result = openTestDatabase();
+  try {
+    let ran = 0;
+    const handle = startRunner(result.db, {
+      log: () => undefined,
+      reconcilerIntervalMs: 10_000_000,
+      holdExpiryIntervalMs: 10_000_000,
+      ttlKeeperIntervalMs: 5,
+      ttlKeeperEnabled: () => true,
+      runTtlKeeper: async () => {
+        ran += 1;
+      },
+    });
+    await waitFor(() => ran >= 1, 1000);
+    handle.stop();
+    assert.ok(ran >= 1);
+  } finally {
+    closeDatabase(result);
+  }
+});
