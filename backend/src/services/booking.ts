@@ -61,7 +61,7 @@ import {
   getExpiredHoldForWalletAndSlot,
   getReconcilableBookings,
   countPendingHoldsForWallet,
-  deleteUnlockedHold,
+  deleteUnlockedHoldSync,
   insertBooking,
   insertBookingHoldIfSlotFree,
   listBookingRowsForClient,
@@ -72,29 +72,28 @@ import {
   clearUnsubmittedEscrowContractId,
   claimEscrowLock,
   releaseEscrowLock,
-  markBalancePaidCashIfUnpaid,
-  markBalancePaidPlatform,
+  markBalancePaidCashIfUnpaidSync,
+  markBalancePaidPlatformSync,
   markBookingArrived,
   markClientReminderShown,
-  declineBookingHold,
+  declineBookingHoldSync,
   markProviderReminderShown,
   setClientReminderSilenced,
-  recordDeploySubmission,
+  recordDeploySubmissionSync,
   recordProviderCancellationCountedSync,
-  setEscrowActionSubmittedAt,
-  setBalancePaymentBuiltHash,
-  setEscrowActionTxHash,
+  setEscrowActionSubmittedAtSync,
+  setBalancePaymentBuiltHashSync,
   setEscrowActionTxHashSync,
-  setEscrowFundTxHash,
-  setPendingDispute,
+  setEscrowFundTxHashSync,
+  setPendingDisputeSync,
   updateBalanceState,
   updateClientEmail,
-  updateEscrowContractId,
+  updateEscrowContractIdSync,
   updateEscrowStateIfNotTerminalSync,
   type BookingRow,
   type EscrowActionKind,
 } from "../db/bookings.js";
-import { correctInPersonBalanceOnce, updateIntakeAnswersWhileHold } from "../db/bookings.js";
+import { correctInPersonBalanceOnceSync, updateIntakeAnswersWhileHold } from "../db/bookings.js";
 import {
   applyIntakeAnswerEdit,
   missingRequiredIntakeAnswers,
@@ -119,8 +118,8 @@ import {
 import { insertAdminDecisionAuditSync } from "../db/adminDecisionAudit.js";
 import { recordEscrowEventForBothParties } from "../db/escrowEvents.js";
 import { listContractDeployments, recordContractDeployment } from "../db/escrowContractDeployments.js";
-import { escrowDisputeOpenings, bookings } from "../db/schema.js";
-import { getEscrowDisputeOpening, getEscrowDisputeOpeningsForBookings, recordEscrowDisputeOpening } from "../db/escrowDisputeOpenings.js";
+import { type AuditRole, escrowDisputeOpenings, bookings } from "../db/schema.js";
+import { getEscrowDisputeOpening, getEscrowDisputeOpeningsForBookings, recordEscrowDisputeOpeningSync } from "../db/escrowDisputeOpenings.js";
 import { getProviderProfileById, getProviderProfileByWallet } from "../db/providerProfiles.js";
 import { getReviewByBookingId, getReviewsForBookings, toReviewView, type ReviewView } from "../db/reviews.js";
 import { computeDepositAmount, NotAProviderError, ProviderNotFoundError } from "./profile.js";
@@ -133,7 +132,8 @@ import {
   type SubmitPaymentDeps,
 } from "../payments/stellar.js";
 import { PaymentUnavailableError } from "../payments/errors.js";
-import type { Db } from "../db/client.js";
+import { appendAuditEntrySync, auditedTransaction, type AuditAction, type AuditDetail } from "../db/auditLog.js";
+import type { Db, DbOrTx } from "../db/client.js";
 import { BALANCE_STATES, type BalanceState, type DisputeOpenerRole, type DisputeOutcome, type DisputeReason } from "../db/schema.js";
 
 /** Pactly's only supported asset for now (PRD): the deposit's trustline
@@ -805,6 +805,18 @@ function requireHoldNotDeclined(booking: BookingRow): void {
   }
 }
 
+/** Appends one step of `booking` to the audit chain, inside the transaction
+ * that records the step itself. */
+function auditBookingStep(
+  tx: DbOrTx,
+  bookingId: string,
+  actor: { wallet: string; role: AuditRole },
+  action: AuditAction,
+  extra: { txHash?: string; detail?: AuditDetail } = {},
+): void {
+  appendAuditEntrySync(tx, { actorWallet: actor.wallet, role: actor.role, action, target: { type: "booking", id: bookingId }, ...extra });
+}
+
 /**
  * A shop declines an unlocked hold on its own slot: the hold ends at once,
  * the slot is bookable again, and the client's views report it as declined.
@@ -821,7 +833,11 @@ export async function declineHold(
   now: number = Math.floor(Date.now() / 1000),
 ): Promise<void> {
   const booking = await getBookingForProvider(db, bookingId, providerWalletAddress);
-  const declined = await declineBookingHold(db, booking.id, now);
+  const declined = auditedTransaction(db, (tx) => {
+    const changed = declineBookingHoldSync(tx, booking.id, now);
+    if (changed) auditBookingStep(tx, booking.id, { wallet: providerWalletAddress, role: "provider" }, "hold.declined");
+    return changed;
+  });
   if (!declined) {
     throw new BookingEscrowStateError(
       `Booking "${bookingId}" must be an unlocked hold to decline it (escrowState is "${booking.escrowState}")`,
@@ -1031,7 +1047,13 @@ export async function lockDeposit(
     throw error;
   }
   try {
-    await updateEscrowContractId(db, bookingId, deployResult.contractId, deployResult.unsignedXdr, deployResult.txHash, deps.anchorQuoteId);
+    auditedTransaction(db, (tx) => {
+      updateEscrowContractIdSync(tx, bookingId, deployResult.contractId, deployResult.unsignedXdr, deployResult.txHash, deps.anchorQuoteId);
+      auditBookingStep(tx, bookingId, { wallet: booking.clientWalletAddress, role: "client" }, "build.deploy", {
+        txHash: deployResult.txHash,
+        detail: { contractId: deployResult.contractId, amount: booking.depositAmount, asset: DEPOSIT_ASSET_SYMBOL },
+      });
+    });
   } catch (error) {
     await releaseEscrowLock(db, bookingId, claimToken);
     if (error instanceof TypeError) {
@@ -1152,7 +1174,13 @@ export async function fundDeposit(
     clientAddress: booking.clientWalletAddress,
     amount: booking.depositAmount,
   });
-  await setEscrowFundTxHash(db, bookingId, result.txHash);
+  auditedTransaction(db, (tx) => {
+    setEscrowFundTxHashSync(tx, bookingId, result.txHash);
+    auditBookingStep(tx, bookingId, { wallet: booking.clientWalletAddress, role: "client" }, "build.fund", {
+      txHash: result.txHash,
+      detail: { amount: booking.depositAmount, asset: DEPOSIT_ASSET_SYMBOL },
+    });
+  });
   return result;
 }
 
@@ -1226,7 +1254,7 @@ export async function resolveBookingDispute(
   });
 
   const decidedAt = Math.floor(Date.now() / 1000);
-  db.transaction((tx) => {
+  auditedTransaction(db, (tx) => {
     recordEscrowDisputeResolutionSync(tx, {
       bookingId,
       contractId: booking.escrowContractId as string,
@@ -1238,6 +1266,13 @@ export async function resolveBookingDispute(
     // so `submitSignedTransaction`'s hash-matching rule can check every
     // Story 3.6 action's hash from one row, without a second query.
     setEscrowActionTxHashSync(tx, bookingId, "resolve", result.txHash);
+    auditBookingStep(
+      tx,
+      bookingId,
+      { wallet: audit?.adminWallet ?? config.trustlessWorkPlatformAddress, role: "admin" },
+      "build.resolve",
+      { txHash: result.txHash, detail: { outcome, amount: booking.depositAmount, asset: DEPOSIT_ASSET_SYMBOL } },
+    );
     if (audit) {
       const cleanReason = typeof audit.reason === "string" ? audit.reason.trim() : "";
       insertAdminDecisionAuditSync(tx, {
@@ -1380,7 +1415,10 @@ export async function completeAppointment(
     );
   }
   const result = await adapter.complete({ contractId: booking.escrowContractId, providerAddress: providerWalletAddress });
-  await setEscrowActionTxHash(db, bookingId, "complete", result.txHash);
+  auditedTransaction(db, (tx) => {
+    setEscrowActionTxHashSync(tx, bookingId, "complete", result.txHash);
+    auditBookingStep(tx, bookingId, { wallet: providerWalletAddress, role: "provider" }, "build.complete", { txHash: result.txHash });
+  });
   return result;
 }
 
@@ -1419,7 +1457,10 @@ export async function approveAppointment(
     );
   }
   const result = await adapter.approve({ contractId: booking.escrowContractId, clientAddress: clientWalletAddress });
-  await setEscrowActionTxHash(db, bookingId, "approve", result.txHash);
+  auditedTransaction(db, (tx) => {
+    setEscrowActionTxHashSync(tx, bookingId, "approve", result.txHash);
+    auditBookingStep(tx, bookingId, { wallet: clientWalletAddress, role: "client" }, "build.approve", { txHash: result.txHash });
+  });
   return result;
 }
 
@@ -1484,7 +1525,17 @@ export async function releaseDeposit(
     // `updateEscrowStateIfNotTerminalSync` is the reconciler's own writer:
     // this mirrors evidence the reconciler has already recorded, never
     // invents a chain transition (AD-1).
-    updateEscrowStateIfNotTerminalSync(db, bookingId, "released");
+    auditedTransaction(db, (tx) => {
+      if (updateEscrowStateIfNotTerminalSync(tx, bookingId, "released")) {
+        appendAuditEntrySync(tx, {
+          actorWallet: null,
+          role: "system",
+          action: "chain.released",
+          target: { type: "booking", id: bookingId },
+          detail: { contractId: lifecycle.contractId, escrowState: "released" },
+        });
+      }
+    });
     return { status: "applied", contractId: booking.escrowContractId };
   }
 
@@ -1504,7 +1555,10 @@ export async function releaseDeposit(
   // block this: the retry exists precisely for that in-flight case, and the
   // chain-applied check above is what refuses a retry after success.
   const result = await adapter.release({ contractId: booking.escrowContractId, providerAddress: providerWalletAddress });
-  await setEscrowActionTxHash(db, bookingId, "release", result.txHash);
+  auditedTransaction(db, (tx) => {
+    setEscrowActionTxHashSync(tx, bookingId, "release", result.txHash);
+    auditBookingStep(tx, bookingId, { wallet: providerWalletAddress, role: "provider" }, "build.release", { txHash: result.txHash });
+  });
   return { status: "ready", contractId: booking.escrowContractId, ...result };
 }
 
@@ -1660,7 +1714,13 @@ export async function openDispute(
   const result = await adapter.startDispute({ contractId: booking.escrowContractId, signerAddress: walletAddress, reason });
   const suggestedOutcome = computeSuggestedOutcome(reason, booking, now);
   const providerAddress = await requireProviderAddress(db, booking);
-  await setPendingDispute(db, bookingId, { txHash: result.txHash, reason, openerWallet: walletAddress, openerRole: role, note: trimmedNote || undefined, evidenceHash: evidenceHash || undefined });
+  auditedTransaction(db, (tx) => {
+    setPendingDisputeSync(tx, bookingId, { txHash: result.txHash, reason, openerWallet: walletAddress, openerRole: role, note: trimmedNote || undefined, evidenceHash: evidenceHash || undefined });
+    auditBookingStep(tx, bookingId, { wallet: walletAddress, role }, "build.dispute", {
+      txHash: result.txHash,
+      detail: { reasonCode: reason },
+    });
+  });
   // Issue #31: record a "dispute" event for both parties.
   await recordEscrowEventForBothParties(db, booking.id, booking.clientWalletAddress, providerAddress, "dispute", now);
   return { ...result, reason, suggestedOutcome, note: trimmedNote || undefined, evidenceHash: evidenceHash || undefined };
@@ -1912,7 +1972,13 @@ export async function buildBalancePayment(
       `Could not reach the Stellar network to build the balance payment: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  await setBalancePaymentBuiltHash(db, bookingId, built.txHash);
+  auditedTransaction(db, (tx) => {
+    setBalancePaymentBuiltHashSync(tx, bookingId, built.txHash);
+    auditBookingStep(tx, bookingId, { wallet: clientWalletAddress, role: "client" }, "build.balance", {
+      txHash: built.txHash,
+      detail: { amount: booking.balanceAmount, asset: usdc.code },
+    });
+  });
   return { unsignedXdr: built.unsignedXdr };
 }
 
@@ -1964,7 +2030,18 @@ export async function submitBalancePayment(
     throw new XdrMismatchError();
   }
   const result = await submitBalancePaymentTransaction(signedXdr, deps);
-  const recorded = await markBalancePaidPlatform(db, bookingId, result.txHash);
+  const recorded = auditedTransaction(db, (tx) => {
+    const changed = markBalancePaidPlatformSync(tx, bookingId, result.txHash);
+    // The payment is on the ledger either way.
+    auditBookingStep(
+      tx,
+      bookingId,
+      { wallet: clientWalletAddress, role: "client" },
+      changed ? "balance.paid-platform" : "balance.paid-unrecorded",
+      { txHash: result.txHash, detail: { amount: booking.balanceAmount } },
+    );
+    return changed;
+  });
   if (!recorded) {
     console.error(
       `[balance-payment] booking ${bookingId} confirmed on chain (tx ${result.txHash}) but could not be recorded -- ` +
@@ -2011,7 +2088,15 @@ export async function markBalancePaidCash(db: Db, bookingId: string, providerWal
   if (booking.balanceAmount === "0") {
     throw new NothingToPayError();
   }
-  const recorded = await markBalancePaidCashIfUnpaid(db, bookingId);
+  const recorded = auditedTransaction(db, (tx) => {
+    const changed = markBalancePaidCashIfUnpaidSync(tx, bookingId);
+    if (changed) {
+      auditBookingStep(tx, bookingId, { wallet: providerWalletAddress, role: "provider" }, "balance.paid-cash", {
+        detail: { amount: booking.balanceAmount },
+      });
+    }
+    return changed;
+  });
   if (!recorded) {
     const current = await getBookingById(db, bookingId);
     throw new BookingEscrowStateError(
@@ -2091,7 +2176,16 @@ export async function correctInPersonBalance(
   if (booking.inPersonBalanceCorrectedAt !== null) {
     throw new InPersonBalanceCorrectionError("already_corrected", "This in-person balance was already corrected once.");
   }
-  const applied = await correctInPersonBalanceOnce(db, bookingId, amount, now);
+  const previousAmount = booking.inPersonBalanceAmount;
+  const applied = auditedTransaction(db, (tx) => {
+    const changed = correctInPersonBalanceOnceSync(tx, bookingId, amount, now);
+    if (changed) {
+      auditBookingStep(tx, bookingId, { wallet: providerWalletAddress, role: "provider" }, "balance.corrected", {
+        detail: { amount, previousAmount },
+      });
+    }
+    return changed;
+  });
   if (!applied) {
     // Another correction landed between the read above and this write.
     throw new InPersonBalanceCorrectionError("already_corrected", "This in-person balance was already corrected once.");
@@ -2177,7 +2271,11 @@ export async function cancelHold(
   if (booking.holdExpiresAt !== null && booking.holdExpiresAt < now) {
     throw new BookingHoldExpiredError();
   }
-  const removed = await deleteUnlockedHold(db, bookingId, walletAddress, now);
+  const removed = auditedTransaction(db, (tx) => {
+    const deleted = deleteUnlockedHoldSync(tx, bookingId, walletAddress, now);
+    if (deleted) auditBookingStep(tx, bookingId, { wallet: walletAddress, role: "client" }, "hold.cancelled");
+    return deleted;
+  });
   if (!removed) {
     // The booking changed between the read above and the delete.
     throw new BookingEscrowStateError("This booking changed while cancelling. Reload and try again.");
@@ -2656,41 +2754,50 @@ export async function submitSignedTransaction(
     await requireDisputeWindowOpen(db, booking, booking.pendingDisputeReason, now);
   }
 
+  // `role` is what the caller proved to be, so it names the wallet too.
+  const submitter: { wallet: string; role: AuditRole } =
+    role === "client"
+      ? { wallet: booking.clientWalletAddress, role: "client" }
+      : role === "provider"
+        ? { wallet: await requireProviderAddress(db, booking), role: "provider" }
+        : { wallet: config.trustlessWorkPlatformAddress, role: "admin" };
+
   const result = await adapter.submit(signedXdr);
 
-  if (match.kind === "deploy" && booking.escrowContractId && booking.escrowDeployTxHash) {
-    await recordDeploySubmission(db, bookingId, booking.escrowContractId, booking.escrowDeployTxHash, now + HOLD_DURATION_SECONDS, now);
-  } else if (match.kind === "dispute") {
-    if (booking.escrowContractId && booking.pendingDisputeReason && booking.pendingDisputeOpenerWallet && booking.pendingDisputeOpenerRole) {
-      const suggestedOutcome = computeSuggestedOutcome(booking.pendingDisputeReason, booking, now);
-      await recordEscrowDisputeOpening(db, {
-        bookingId,
-        contractId: booking.escrowContractId,
-        openedByWallet: booking.pendingDisputeOpenerWallet,
-        openedByRole: booking.pendingDisputeOpenerRole,
-        reason: booking.pendingDisputeReason,
-        suggestedOutcome,
-        txHash: hash,
-        openedAt: now,
-        note: booking.pendingDisputeNote ?? undefined,
-        evidenceHash: booking.pendingDisputeEvidenceHash ?? undefined,
-      });
-      // Issue #2: the provider's cancellation counter moves only when the
-      // provider is the cancelling party -- the reason the dispute was opened
-      // under is what names that, never who pressed the button (either side
-      // may report a provider cancellation). The booking-level marker makes
-      // this once-only. A client cancel, a no-show, a plain disagreement and
-      // every refund/release path leave it untouched.
-      if (booking.pendingDisputeReason === "provider-cancel") {
-        db.transaction((tx) => {
-          recordProviderCancellationCountedSync(tx, bookingId, booking.providerProfileId, now);
+  auditedTransaction(db, (tx) => {
+    if (match.kind === "deploy" && booking.escrowContractId && booking.escrowDeployTxHash) {
+      recordDeploySubmissionSync(tx, bookingId, booking.escrowContractId, booking.escrowDeployTxHash, now + HOLD_DURATION_SECONDS, now);
+    } else if (match.kind === "dispute") {
+      if (booking.escrowContractId && booking.pendingDisputeReason && booking.pendingDisputeOpenerWallet && booking.pendingDisputeOpenerRole) {
+        const suggestedOutcome = computeSuggestedOutcome(booking.pendingDisputeReason, booking, now);
+        recordEscrowDisputeOpeningSync(tx, {
+          bookingId,
+          contractId: booking.escrowContractId,
+          openedByWallet: booking.pendingDisputeOpenerWallet,
+          openedByRole: booking.pendingDisputeOpenerRole,
+          reason: booking.pendingDisputeReason,
+          suggestedOutcome,
+          txHash: hash,
+          openedAt: now,
+          note: booking.pendingDisputeNote ?? undefined,
+          evidenceHash: booking.pendingDisputeEvidenceHash ?? undefined,
         });
+        // Issue #2: the provider's cancellation counter moves only when the
+        // provider is the cancelling party -- the reason the dispute was opened
+        // under is what names that, never who pressed the button (either side
+        // may report a provider cancellation). The booking-level marker makes
+        // this once-only. A client cancel, a no-show, a plain disagreement and
+        // every refund/release path leave it untouched.
+        if (booking.pendingDisputeReason === "provider-cancel") {
+          recordProviderCancellationCountedSync(tx, bookingId, booking.providerProfileId, now);
+        }
       }
+      setEscrowActionSubmittedAtSync(tx, bookingId, "dispute", now);
+    } else if (match.kind === "complete" || match.kind === "approve" || match.kind === "release" || match.kind === "resolve") {
+      setEscrowActionSubmittedAtSync(tx, bookingId, match.kind, now);
     }
-    await setEscrowActionSubmittedAt(db, bookingId, "dispute", now);
-  } else if (match.kind === "complete" || match.kind === "approve" || match.kind === "release" || match.kind === "resolve") {
-    await setEscrowActionSubmittedAt(db, bookingId, match.kind, now);
-  }
+    auditBookingStep(tx, bookingId, submitter, `submit.${match.kind}`, { txHash: hash });
+  });
 
   return result;
 }

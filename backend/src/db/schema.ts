@@ -868,6 +868,32 @@ export const adminDecisionAudit = sqliteTable("admin_decision_audit", {
   decidedAt: integer("decided_at").notNull(),
 });
 
+export const AUDIT_ROLES = ["client", "provider", "admin", "server", "system"] as const;
+export type AuditRole = (typeof AUDIT_ROLES)[number];
+
+export const AUDIT_TARGET_TYPES = ["booking", "cash-out", "application", "provider", "category"] as const;
+export type AuditTargetType = (typeof AUDIT_TARGET_TYPES)[number];
+
+/** Every step that moves money, and every admin action, as one hash chain
+ * (`db/auditLog.ts`). Triggers in `migrations.ts` make it append-only. */
+export const auditLog = sqliteTable("audit_log", {
+  /** 1, 2, 3, ... without gaps. */
+  seq: integer("seq").primaryKey(),
+  actorWallet: text("actor_wallet"),
+  role: text("role", { enum: AUDIT_ROLES }).notNull(),
+  action: text("action").notNull(),
+  targetType: text("target_type", { enum: AUDIT_TARGET_TYPES }),
+  targetId: text("target_id"),
+  txHash: text("tx_hash"),
+  requestId: text("request_id"),
+  /** UTC epoch milliseconds. */
+  createdAt: integer("created_at").notNull(),
+  /** JSON, see `AuditDetail`. */
+  detail: text("detail").notNull(),
+  prevHash: text("prev_hash").notNull(),
+  hash: text("hash").notNull().unique(),
+});
+
 export const escrowDisputeOpenings = sqliteTable("escrow_dispute_openings", {
   bookingId: text("booking_id").primaryKey(),
   contractId: text("contract_id").notNull(),

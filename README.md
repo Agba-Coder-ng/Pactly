@@ -112,6 +112,18 @@ npm run dev                 # backend + frontend together
 
 The backend reads every variable once in `backend/src/config.ts` and exits, naming the variable, if one is missing from `.env`.
 
+#### Audit log
+
+Every step that moves money and every admin action is stored in `audit_log`, an append-only table in which each entry carries the hash of the one before it. To check it:
+
+```bash
+npm run -w backend audit:verify                                # the configured database
+npm run -w backend audit:verify -- --db backup.db              # any other file; opened read-only
+npm run -w backend audit:verify -- --expect <seq>:<hash>       # also detects a log that was cut short
+```
+
+The command exits with 1 and names the first broken entry. A log that lost its newest entries, for example after restoring a backup, still looks intact on its own. Note down `GET /admin/audit/head` somewhere outside the database from time to time and pass it as `--expect`.
+
 #### `npm run demo:reset`
 
 A one-command rehearsal reset (Story 3.8): deletes the SQLite database file, reopens it (which migrates it, see `backend/src/db/client.ts`), reseeds the same demo dataset `seed:demo` uses, and prints every seeded provider's profile link plus which wallets the demo expects to be configured:
