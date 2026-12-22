@@ -14,11 +14,14 @@
 import { config } from "./config.js";
 import type { Db } from "./db/client.js";
 import { expireHolds } from "./services/booking.js";
+import { pollAnchorTransfersOnce } from "./services/anchorPoller.js";
+import type { AnchorFetchLike } from "./anchor/http.js";
 import { realListEscrows, runReconcilerOnce } from "./escrow/trustless-work/reconciler.js";
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
 const RECONCILER_INTERVAL_MS = 15_000;
 const HOLD_EXPIRY_INTERVAL_MS = 30_000;
+const ANCHOR_POLL_INTERVAL_MS = 15_000;
 
 function defaultLog(message: string): void {
   console.error(message);
@@ -67,6 +70,9 @@ export interface StartRunnerOptions {
    * row needs this to actually match that row's own platform/disputeResolver/
    * admin roles. */
   reconcilerPlatformAddress?: string;
+  anchorPollIntervalMs?: number;
+  anchorFetch?: AnchorFetchLike;
+  now?: () => number;
 }
 
 export interface RunnerHandle {
@@ -89,7 +95,9 @@ export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHan
   let stopped = false;
   let reconcilerTimer: NodeJS.Timeout | undefined;
   let holdExpiryTimer: NodeJS.Timeout | undefined;
+  let anchorPollTimer: NodeJS.Timeout | undefined;
   let warnedConfigIncomplete = false;
+  const anchorPollIntervalMs = options.anchorPollIntervalMs ?? ANCHOR_POLL_INTERVAL_MS;
 
   function scheduleReconciler(): void {
     if (stopped) return;
@@ -140,14 +148,31 @@ export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHan
     holdExpiryTimer.unref?.();
   }
 
+  function scheduleAnchorPoll(): void {
+    if (stopped) return;
+    anchorPollTimer = setTimeout(async () => {
+      await runTickIsolated(
+        "anchor-poll",
+        async () => {
+          await pollAnchorTransfersOnce(db, { fetchImpl: options.anchorFetch, now: options.now });
+        },
+        log,
+      );
+      scheduleAnchorPoll();
+    }, anchorPollIntervalMs);
+    anchorPollTimer.unref?.();
+  }
+
   scheduleReconciler();
   scheduleHoldExpiry();
+  scheduleAnchorPoll();
 
   return {
     stop: () => {
       stopped = true;
       if (reconcilerTimer) clearTimeout(reconcilerTimer);
       if (holdExpiryTimer) clearTimeout(holdExpiryTimer);
+      if (anchorPollTimer) clearTimeout(anchorPollTimer);
     },
   };
 }
@@ -166,6 +191,13 @@ export async function runRunnerTicksOnce(db: Db, options: StartRunnerOptions = {
     "hold-expiry",
     async () => {
       expireHolds(db, Math.floor(Date.now() / 1000), log);
+    },
+    log,
+  );
+  await runTickIsolated(
+    "anchor-poll",
+    async () => {
+      await pollAnchorTransfersOnce(db, { fetchImpl: options.anchorFetch, now: options.now });
     },
     log,
   );

@@ -609,4 +609,23 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "client_reminder_silenced")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_reminder_silenced INTEGER NOT NULL DEFAULT 0`);
   }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_needs_reauth")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_needs_reauth INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!hasColumn(sqlite, "cash_outs", "needs_reauth")) {
+    sqlite.exec(`ALTER TABLE cash_outs ADD COLUMN needs_reauth INTEGER NOT NULL DEFAULT 0`);
+  }
+  sqlite.exec(`CREATE TABLE IF NOT EXISTS anchor_status_transitions (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    previous_status TEXT,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`);
+  sqlite.exec(`CREATE TABLE IF NOT EXISTS job_leases (
+    name TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  )`);
 }

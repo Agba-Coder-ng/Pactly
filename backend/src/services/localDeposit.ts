@@ -13,18 +13,6 @@ import {
   QuoteStaleError,
 } from "../anchor/errors.js";
 import { type AnchorFetchLike } from "../anchor/http.js";
-
-/** Compares two anchor amounts as 2-decimal money: `"1250.0"` and
- * `"1250.00"` are the same price, `"1250.01"` is not. The anchor is free to
- * trim trailing zeros, so a plain string compare would refuse a perfectly
- * unchanged price. */
-function toTwoDecimalPlaces(amount: string): string {
-  const parsed = Number(amount);
-  if (!Number.isFinite(parsed)) {
-    return amount.trim();
-  }
-  return parsed.toFixed(2);
-}
 import {
   fetchSep6DepositLimits,
   fetchSep6Transaction,
@@ -43,7 +31,6 @@ import {
 } from "../anchor/sep38.js";
 import { accountHasUsdcTrustline } from "../anchor/trustline.js";
 import { resolveUsdcAsset } from "../anchor/usdc.js";
-import { accountHasUsdcTrustline } from "../anchor/trustline.js";
 import {
   extendHoldExpiresAt,
   setAnchorDeposit,
@@ -71,7 +58,6 @@ import {
   XdrMismatchError,
   getBookingForClient,
 } from "./booking.js";
-import { accountHasUsdcTrustline } from "../anchor/trustline.js";
 
 export { BookingEscrowStateError, BookingHoldExpiredError, BookingNotFoundError, XdrMismatchError } from "./booking.js";
 
@@ -115,6 +101,7 @@ function mapSep6Status(status: string): LocalDepositUiStatus {
       return "paying";
     case "error":
     case "expired":
+    case "refunded":
     case "no_market":
     case "too_small":
     case "too_large":
@@ -270,6 +257,7 @@ export interface LocalDepositView {
   sandbox: boolean;
   stale?: boolean;
   reason?: string;
+  needsReauth?: boolean;
 }
 
 function toView(booking: BookingRow, extras: { stale?: boolean; reason?: string } = {}): LocalDepositView {
@@ -285,7 +273,24 @@ function toView(booking: BookingRow, extras: { stale?: boolean; reason?: string 
     sandbox: isSandboxAnchor(),
     stale: extras.stale,
     reason: extras.reason ?? (status === "failed" ? "The transfer did not go through. You can try again or pay with your wallet." : undefined),
+    needsReauth: booking.anchorDepositNeedsReauth === 1 ? true : undefined,
   };
+}
+
+/** Reads the stored local-deposit state. Does not call the anchor. */
+export async function readLocalDeposit(
+  db: Db,
+  bookingId: string,
+  walletAddress: string,
+  deps: LocalDepositDeps = {},
+): Promise<LocalDepositView> {
+  const nowSeconds = Math.floor((deps.now?.() ?? Date.now()) / 1000);
+  const booking = await getBookingForClient(db, bookingId, walletAddress);
+  if (!booking.anchorDepositId) {
+    throw new BookingEscrowStateError("No local-currency transfer is in progress for this booking.");
+  }
+  void nowSeconds;
+  return toView(booking);
 }
 
 async function loadOwnedHold(db: Db, bookingId: string, walletAddress: string, nowSeconds: number): Promise<BookingRow> {
@@ -563,5 +568,9 @@ export async function simulateLocalDeposit(
   const quote = await fetchIndicativePrice({ amount: booking.depositAmount }, { fetchImpl: deps.fetchImpl });
   const amount = toConfiguredDecimalPlaces(rawAmount, quote.fiat.decimals);
   await simulateSep6BankTransfer(booking.anchorDepositId, amount, { fetchImpl: deps.fetchImpl });
-  return pollLocalDeposit(db, bookingId, walletAddress, deps);
+  const token = await requireFreshAnchorJwt(db, walletAddress, authDeps(deps));
+  const { refreshDepositFromAnchor } = await import("./anchorPoller.js");
+  await refreshDepositFromAnchor(db, booking, token, { fetchImpl: deps.fetchImpl, now: deps.now });
+  const fresh = await getBookingForClient(db, bookingId, walletAddress);
+  return toView(fresh);
 }

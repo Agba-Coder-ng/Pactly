@@ -227,7 +227,12 @@ export type BalanceState = (typeof BALANCE_STATES)[number];
  * cause is a shop closing that whole date; a released hold is expired
  * (`holdExpiresAt` set to the release moment) so the slot is free again,
  * and the client-facing views read this reason to say so plainly. */
-export const HOLD_RELEASE_REASONS = ["shop-closed-date"] as const;
+export const HOLD_RELEASE_REASONS = [
+  "shop-closed-date",
+  "transfer-failed",
+  "transfer-expired",
+  "transfer-refunded",
+] as const;
 export type HoldReleaseReason = (typeof HOLD_RELEASE_REASONS)[number];
 
 /**
@@ -502,6 +507,8 @@ export const bookings = sqliteTable("bookings", {
   anchorDepositAmountIn: text("anchor_deposit_amount_in"),
   /** UTC epoch seconds -- last successful poll (or open). */
   anchorDepositUpdatedAt: integer("anchor_deposit_updated_at"),
+  /** 1 when the stored anchor token expired and the client must sign in again. */
+  anchorDepositNeedsReauth: integer("anchor_deposit_needs_reauth").notNull().default(0),
   /** Hash of the unsigned change-trust XDR built when the wallet had no
    * USDC trustline -- submit matches against this the same way 3.7's
    * balance payment does. */
@@ -608,6 +615,27 @@ export const cashOuts = sqliteTable("cash_outs", {
   updatedAt: integer("updated_at").notNull(),
   /** UTC epoch seconds -- set once the payment is confirmed on chain. */
   sentAt: integer("sent_at"),
+  /** 1 when the stored anchor token expired and the provider must sign in again. */
+  needsReauth: integer("needs_reauth").notNull().default(0),
+});
+
+/** One row per observed anchor status change, written once, with the
+ * status it replaced so a live view can replay the sequence. */
+export const anchorStatusTransitions = sqliteTable("anchor_status_transitions", {
+  id: text("id").primaryKey(),
+  kind: text("kind", { enum: ["deposit", "cash-out"] }).notNull(),
+  subjectId: text("subject_id").notNull(),
+  previousStatus: text("previous_status"),
+  status: text("status").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+/** Minimum lease so two runner instances do not poll the same transfer.
+ * Issue #264's full job registry is not on main yet. */
+export const jobLeases = sqliteTable("job_leases", {
+  name: text("name").primaryKey(),
+  owner: text("owner").notNull(),
+  expiresAt: integer("expires_at").notNull(),
 });
 
 /**
@@ -1022,7 +1050,7 @@ export const escrowEvents = sqliteTable("escrow_events", {
    * provider's wallet on this booking. */
   walletAddress: text("wallet_address").notNull(),
   /** `lock` | `release` | `dispute` | `resolve`. */
-  type: text("type", { enum: ["lock", "release", "dispute", "resolve"] }).notNull(),
+  type: text("type", { enum: ["lock", "release", "dispute", "resolve", "deposit-received"] }).notNull(),
   /** UTC epoch seconds -- the event's own wall-clock when it was recorded. */
   createdAt: integer("created_at").notNull(),
 });
