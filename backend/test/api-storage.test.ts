@@ -690,6 +690,10 @@ async function loadApp() {
   }
 }
 
+function sessionIdFor(wallet: string): string {
+  return `storage-test-session-${wallet}`;
+}
+
 test("two concurrent POST /bookings/hold requests through the app both keep their holds", async (t) => {
   const app = await loadApp();
   if (!app.ok) {
@@ -710,8 +714,8 @@ test("two concurrent POST /bookings/hold requests through the app both keep thei
     const runs = await Promise.all(
       clients.map(async (client, index) => {
         const headers = {
-          authorization: `Bearer ${await issuePactlyJwt(client.wallet)}`,
-          "x-pactly-assertion": await issueMoneyAssertionToken(client.wallet),
+          authorization: `Bearer ${await issuePactlyJwt(client.wallet, { sessionId: sessionIdFor(client.wallet) })}`,
+          "x-pactly-assertion": await issueMoneyAssertionToken(client.wallet, { sessionId: sessionIdFor(client.wallet) }),
           "content-type": "application/json",
         };
         return runPersisted({
@@ -723,6 +727,11 @@ test("two concurrent POST /bookings/hold requests through the app both keep thei
           execute: async (path, attempt) => {
             const opened = openDatabase(path);
             try {
+              // A session token is only accepted while its session row exists.
+              opened.sqlite
+                .prepare(`INSERT OR IGNORE INTO pactly_sessions (id, wallet_address, created_at, last_seen_at, device, renewal_hash)
+                  VALUES (?, ?, ?, ?, 'test', ?)`)
+                .run(sessionIdFor(client.wallet), client.wallet, Date.now(), Date.now(), `renewal-${client.wallet}`);
               const response = await createApp(opened.db).request("/bookings/hold", {
                 method: "POST",
                 headers,
