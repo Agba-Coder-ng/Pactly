@@ -181,6 +181,13 @@ const STATEMENTS: readonly string[] = [
     deployed_at INTEGER NOT NULL,
     PRIMARY KEY (booking_id, contract_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS custodial_signature_audit (
+    id TEXT PRIMARY KEY,
+    wallet_address TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    transaction_hash TEXT NOT NULL,
+    signed_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS escrow_events (
     id TEXT PRIMARY KEY,
     booking_id TEXT NOT NULL REFERENCES bookings(id),

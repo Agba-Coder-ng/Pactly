@@ -1072,6 +1072,14 @@ export const jobs = sqliteTable("jobs", {
   runCount: integer("run_count").notNull().default(0),
 });
 
+export const custodialSignatureAudit = sqliteTable("custodial_signature_audit", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  classification: text("classification").notNull(),
+  transactionHash: text("transaction_hash").notNull(),
+  signedAt: integer("signed_at").notNull(),
+});
+
 export const walletLoginFailures = sqliteTable("wallet_login_failures", {
   bucket: text("bucket").primaryKey(),
   count: integer("count").notNull(),
