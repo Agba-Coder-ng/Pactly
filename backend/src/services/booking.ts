@@ -869,8 +869,9 @@ function integerSmallestUnits(value: string): bigint | undefined {
   return /^\d+$/.test(value) ? BigInt(value) : undefined;
 }
 
-/** Trustline and balance from one account read, unless a test injects the
- * older `hasTrustline` seam without a `loadAccount`. */
+/** Trustline and balance from one account read. The older `hasTrustline`
+ * seam alone answers only the trustline question; the balance then has to
+ * come from `readUsdcBalance`. */
 async function readLockWallet(account: string, deps: LockDepositDeps): Promise<ClientUsdcHoldings> {
   const trustline = deps.usdcTrustline ?? {};
   let usdc: UsdcAsset;
@@ -903,11 +904,9 @@ async function readLockWallet(account: string, deps: LockDepositDeps): Promise<C
         `Could not read the USDC balance: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-  } else if (holdings.balanceSmallestUnits === "") {
-    // A test that only answered the trustline question keeps the previous
-    // lock behaviour: a ready wallet is treated as funded.
-    holdings = { ...holdings, balanceSmallestUnits: "1000000000000" };
   }
+  // A trustline answer without a balance leaves `balanceSmallestUnits`
+  // empty, which the comparison refuses as unavailable: never assumed funded.
   return holdings;
 }
 
