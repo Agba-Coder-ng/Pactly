@@ -160,6 +160,14 @@ jobs:
             git diff -- contracts/escrow/test_snapshots
             exit 1
           fi
+      # The snapshots the test run wrote, so a stale set can be replaced
+      # with the CI-generated files.
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: contracts-test-snapshots
+          path: contracts/escrow/test_snapshots
+          if-no-files-found: ignore
       - run: npm run contracts:build -- --locked
       - name: Record wasm size and hash
         run: |
