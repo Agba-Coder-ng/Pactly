@@ -6,6 +6,7 @@
  * behind account readiness is injected so nothing leaves the process.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -45,7 +46,7 @@ test("session routes rotate, list, revoke and reject pre-change access tokens", 
     assert.equal(deleted.status, 200);
     assert.equal((await app.request("/me/sessions", { headers: { authorization: `Bearer ${second.token}` } })).status, 401);
 
-    const legacy = await issuePactlyJwt(wallet);
+    const legacy = await sessionJwt(wallet);
     assert.equal((await app.request("/me/sessions", { headers: { authorization: `Bearer ${legacy}` } })).status, 401);
     const signedOut = await app.request("/auth/sign-out", { method: "POST", headers });
     assert.equal(signedOut.status, 200);
@@ -285,7 +286,7 @@ test("GET /me/account and POST /me/sign: 401 without a JWT, 404 NO_CUSTODIAL_ACC
     assert.equal((await app.request("/me/account")).status, 401);
     assert.equal((await postJson(app, "/me/sign", { unsignedXdr: "AAAA" })).status, 401);
 
-    const legacyToken = await issuePactlyJwt(Keypair.random().publicKey());
+    const legacyToken = await sessionJwt(Keypair.random().publicKey());
     const account = await app.request("/me/account", { headers: { authorization: `Bearer ${legacyToken}` } });
     assert.equal(account.status, 404);
     assert.equal(((await account.json()) as { code: string }).code, "NO_CUSTODIAL_ACCOUNT");

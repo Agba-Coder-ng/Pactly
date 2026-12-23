@@ -1,3 +1,4 @@
+import { sessionJwt } from "./helpers.js";
 /**
  * Admin decision audit (issue #14): approve/reject/resolve record audit rows,
  * failed decisions write nothing, and only admins can read the audit log.
@@ -37,7 +38,7 @@ function validApplication(categoryId: string) {
 
 async function bearer(walletAddress: string): Promise<Record<string, string>> {
   return {
-    authorization: `Bearer ${await issuePactlyJwt(walletAddress)}`,
+    authorization: `Bearer ${await sessionJwt(walletAddress)}`,
     "x-pactly-assertion": await issueMoneyAssertionToken(walletAddress),
     "content-type": "application/json",
   };

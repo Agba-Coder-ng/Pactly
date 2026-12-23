@@ -7,6 +7,7 @@
  * token. One assertion per wallet, five minutes, no exceptions.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -76,7 +77,7 @@ async function release(
   walletAddress: string,
   assertionToken?: string,
 ) {
-  const token = await issuePactlyJwt(walletAddress);
+  const token = await sessionJwt(walletAddress);
   return app.request(`/bookings/${bookingId}/release`, {
     method: "POST",
     headers: {
@@ -159,7 +160,7 @@ test("a real WebAuthn assertion minted through /auth/assertion/options + /verify
     const app = createApp(result.db, {
       escrowAdapter: fakeEscrowAdapter({ release: async () => ({ unsignedXdr: "x", txHash: "release-tx-hash" }) }),
     });
-    const sessionToken = await issuePactlyJwt(seed.providerWalletAddress);
+    const sessionToken = await sessionJwt(seed.providerWalletAddress);
     const authHeaders = { authorization: `Bearer ${sessionToken}`, "content-type": "application/json" };
 
     const optionsResponse = await app.request("/auth/assertion/options", {
@@ -209,7 +210,7 @@ test("/auth/assertion/options is 404 PASSKEY_NOT_REGISTERED for a wallet with no
   try {
     const app = createApp(result.db);
     const walletAddress = Keypair.random().publicKey();
-    const token = await issuePactlyJwt(walletAddress);
+    const token = await sessionJwt(walletAddress);
     const response = await app.request("/auth/assertion/options", {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },

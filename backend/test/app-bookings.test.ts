@@ -12,6 +12,7 @@
  * here as the route's own `503 ESCROW_UNAVAILABLE` mapping.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { StrKey } from "@stellar/stellar-sdk";
@@ -50,7 +51,7 @@ const FAKE_USDC_DEPS = { resolveUsdcAsset: async () => ({ contractId: "CUSDCFAKE
  * its own in `app-money-assertion.test.ts`; the rest of this file is about
  * what happens *after* the gate. */
 async function authHeader(walletAddress: string): Promise<Record<string, string>> {
-  const token = await issuePactlyJwt(walletAddress);
+  const token = await sessionJwt(walletAddress);
   const assertionToken = await issueMoneyAssertionToken(walletAddress);
   return { authorization: `Bearer ${token}`, "x-pactly-assertion": assertionToken };
 }

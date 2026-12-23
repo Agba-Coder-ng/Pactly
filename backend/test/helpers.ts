@@ -8,7 +8,8 @@
  */
 import { randomBytes, randomUUID } from "node:crypto";
 
-import { openDatabase, closeDatabase, type OpenDatabaseResult } from "../src/db/client.js";
+import { openDatabase, closeDatabase as closeOpenDatabase, type OpenDatabaseResult } from "../src/db/client.js";
+import { issuePactlyJwt, type PactlyJwtOptions } from "../src/auth/challenge.js";
 
 export type { OpenDatabaseResult };
 import { availabilitySlots, categories, type BalanceState } from "../src/db/schema.js";
@@ -30,10 +31,40 @@ export const FAKE_USDC: UsdcAsset = {
 /** A real, migrated, throwaway SQLite database -- `openDatabase(":memory:")`
  * per the story's own test convention. */
 export function openTestDatabase(): OpenDatabaseResult {
-  return openDatabase(":memory:");
+  return trackTestDatabase(openDatabase(":memory:"));
 }
 
-export { closeDatabase };
+/** Issue #237: every request needs a live `pactly_sessions` row. The test
+ * databases still open are tracked so {@link sessionJwt} can record the
+ * session in whichever one the app under test reads. */
+const openTestDatabases = new Set<OpenDatabaseResult>();
+
+export function trackTestDatabase(result: OpenDatabaseResult): OpenDatabaseResult {
+  openTestDatabases.add(result);
+  return result;
+}
+
+export function closeDatabase(result: OpenDatabaseResult): void {
+  openTestDatabases.delete(result);
+  closeOpenDatabase(result);
+}
+
+/** A Pactly JWT backed by a live session row in every open test database. */
+export async function sessionJwt(walletAddress: string, options: PactlyJwtOptions = {}): Promise<string> {
+  const sessionId = options.sessionId ?? randomUUID();
+  const now = Date.now();
+  for (const result of openTestDatabases) {
+    if (!result.sqlite.open) {
+      openTestDatabases.delete(result);
+      continue;
+    }
+    result.sqlite
+      .prepare(`INSERT OR IGNORE INTO pactly_sessions (id, wallet_address, created_at, last_seen_at, device, renewal_hash)
+        VALUES (?, ?, ?, ?, 'test', ?)`)
+      .run(sessionId, walletAddress, now, now, randomBytes(16).toString("hex"));
+  }
+  return issuePactlyJwt(walletAddress, { ...options, sessionId });
+}
 
 export async function seedCategory(
   result: OpenDatabaseResult,

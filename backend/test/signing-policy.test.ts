@@ -1,4 +1,5 @@
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Account, Asset, BASE_FEE, Keypair, Networks, Operation, StrKey, TransactionBuilder, WebAuth } from "@stellar/stellar-sdk";
@@ -39,7 +40,7 @@ async function fixture() {
     encryptedSecret: encryptSecret(wallet.secret()), createdAt: 1,
   });
   const app = createApp(result.db, { localDepositDeps: { tomlFetch }, rateLimit: { store: new RateLimitStore() } });
-  const token = await issuePactlyJwt(wallet.publicKey());
+  const token = await sessionJwt(wallet.publicKey());
   function sign(unsignedXdr: string, assertionToken?: string, passkeyContractId?: string) {
     return app.request("/me/sign", {
       method: "POST",
