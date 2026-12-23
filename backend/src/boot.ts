@@ -72,6 +72,7 @@ export function boot(): Promise<BootedServer> {
             integrityIntervalMs: config.integrityCheckIntervalMinutes * 60_000,
           },
         });
+        console.info("[runner] started; see docs/runbooks/workers.md for scheduled-job checks");
         let stopped = false;
         return {
           db,
@@ -80,6 +81,7 @@ export function boot(): Promise<BootedServer> {
             if (stopped) return;
             stopped = true;
             try {
+              console.info("[runner] stopping; see docs/runbooks/workers.md before manual recovery");
               await runner.stop();
             } finally {
               closeDatabase({ sqlite });

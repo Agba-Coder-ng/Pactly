@@ -728,6 +728,24 @@ export const processedEvents = sqliteTable(
   (table) => [primaryKey({ columns: [table.bookingId, table.eventType] })],
 );
 
+/** Contract events that cannot safely change booking state. The event id is
+ * the stable dedupe key because malformed events may have no booking id. */
+export const chainEventAnomalies = sqliteTable("chain_event_anomalies", {
+  eventId: text("event_id").primaryKey(),
+  ledger: integer("ledger").notNull(),
+  reason: text("reason").notNull(),
+  bookingId: text("booking_id"),
+  firstSeenAt: integer("first_seen_at").notNull(),
+});
+
+export const conflictWarningPairs = sqliteTable("conflict_warning_pairs", {
+  slotId: text("slot_id").notNull(),
+  bookingIdA: text("booking_id_a").notNull(),
+  bookingIdB: text("booking_id_b").notNull(),
+  firstSeenAt: integer("first_seen_at").notNull(),
+  lastLoggedAt: integer("last_logged_at").notNull(),
+}, (table) => [primaryKey({ columns: [table.slotId, table.bookingIdA, table.bookingIdB] })]);
+
 /**
  * Story 2.6's own reconciler dedupe ledger (amended 2026-09-19): the
  * reconciler no longer discovers events off `EscrowEvent.kind` (the SDK
