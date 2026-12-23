@@ -719,6 +719,19 @@ export const eventWorkerState = sqliteTable("event_worker_state", {
   updatedAt: integer("updated_at").notNull(),
 });
 
+/** Resume state for the escrow re-index command. `id` is always `1`. */
+export const reindexProgress = sqliteTable("reindex_progress", {
+  id: integer("id").primaryKey(),
+  startLedger: integer("start_ledger").notNull(),
+  phase: text("phase").notNull(),
+  cursor: text("cursor"),
+  lastBookingId: text("last_booking_id"),
+  contractId: text("contract_id").notNull(),
+  latestLedger: integer("latest_ledger").notNull(),
+  oldestLedger: integer("oldest_ledger").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 /**
  * The dedupe ledger AD-9 requires: one row per `(booking_id, event_type)`
  * ever applied. A batch that replays an already-processed pair inserts

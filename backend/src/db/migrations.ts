@@ -191,6 +191,17 @@ const STATEMENTS: readonly string[] = [
     cursor TEXT,
     updated_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS reindex_progress (
+    id INTEGER PRIMARY KEY,
+    start_ledger INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    cursor TEXT,
+    last_booking_id TEXT,
+    contract_id TEXT NOT NULL,
+    latest_ledger INTEGER NOT NULL,
+    oldest_ledger INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS processed_events (
     booking_id TEXT NOT NULL,
     event_type TEXT NOT NULL,
