@@ -10,12 +10,12 @@ use soroban_sdk::{
     vec, Address, BytesN, ConversionError, Env, IntoVal, InvokeError, Symbol, Val, Vec,
 };
 
+use crate::storage::LEDGER_CLOSE_SECONDS;
 use crate::events;
 use crate::storage::{self, DataKey, BUMP_LEDGERS, BUMP_THRESHOLD_LEDGERS};
 use crate::types::{Booking, BookingId, BookingState};
-use crate::storage::LEDGER_CLOSE_SECONDS;
 use crate::{
-    EscrowContract, EscrowContractClient, Error, MAX_DEADLINE_AHEAD_SECONDS,
+    Error, EscrowContract, EscrowContractClient, MAX_DEADLINE_AHEAD_SECONDS,
     SETTLEMENT_MARGIN_SECONDS,
 };
 
@@ -67,7 +67,9 @@ impl Fixture {
         client_contract.initialize(&Address::generate(&env));
 
         let token_admin = Address::generate(&env);
-        let token = env.register_stellar_asset_contract_v2(token_admin).address();
+        let token = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
         let client = Address::generate(&env);
         StellarAssetClient::new(&env, &token).mint(&client, &funding);
 
@@ -123,7 +125,10 @@ impl Fixture {
 
     /// Only the escrow's own events; the token contract emits its own transfer.
     fn own_events(&self) -> soroban_sdk::testutils::ContractEvents {
-        self.env.events().all().filter_by_contract(&self.contract_id)
+        self.env
+            .events()
+            .all()
+            .filter_by_contract(&self.contract_id)
     }
 
     /// The one money event this fixture's booking produces under `name`.
@@ -253,6 +258,255 @@ fn initialize_without_authorization_stores_nothing() {
     });
 }
 
+// Dispute transitions keep the deposit in escrow until an admin distributes it.
+#[test]
+fn either_party_can_open_a_dispute_with_a_timestamp_and_event() {
+    for professional_opens in [false, true] {
+        let f = locked_fixture();
+        let opener = if professional_opens {
+            &f.professional
+        } else {
+            &f.client
+        };
+        f.env.ledger().set_timestamp(NOW + 10);
+        assert_eq!(
+            f.client_contract.try_open_dispute(&f.booking_id, opener),
+            Ok(Ok(()))
+        );
+        assert_eq!(
+            f.own_events(),
+            f.expected_event(Symbol::new(&f.env, "dispute_opened"))
+        );
+        let stored = f.env.as_contract(&f.contract_id, || {
+            storage::get_booking(&f.env, &f.booking_id).unwrap()
+        });
+        assert_eq!(stored.state, BookingState::Disputed);
+        assert_eq!(stored.dispute_opener, Some(opener.clone()));
+        assert_eq!(stored.disputed_at, Some(NOW + 10));
+        assert_eq!(f.token_client().balance(&f.contract_id), f.amount);
+        f.env.as_contract(&f.contract_id, || {
+            assert_eq!(
+                f.env
+                    .storage()
+                    .persistent()
+                    .get_ttl(&DataKey::Booking(f.booking_id.clone())),
+                BUMP_LEDGERS
+            );
+        });
+    }
+}
+
+#[test]
+fn a_stranger_cannot_open_a_dispute_even_with_their_own_signature() {
+    let f = locked_fixture();
+    let stranger = Address::generate(&f.env);
+    let before = f.snapshot();
+    f.env.mock_auths(&[MockAuth {
+        address: &stranger,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "open_dispute",
+            args: (f.booking_id.clone(), stranger.clone()).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert_eq!(
+        f.client_contract.try_open_dispute(&f.booking_id, &stranger),
+        Err(Ok(Error::InvalidDisputeOpener))
+    );
+    assert_nothing_changed(&f, &before);
+}
+
+#[test]
+fn a_dispute_blocks_every_settlement_even_after_the_deadline() {
+    let f = locked_fixture();
+    f.env.ledger().set_timestamp(f.cancel_deadline - 1);
+    f.client_contract.open_dispute(&f.booking_id, &f.client);
+    let before = f.snapshot();
+    f.env.ledger().set_timestamp(f.cancel_deadline + 1);
+    for (name, call) in EVERY_SETTLEMENT_PATH {
+        assert_eq!(call(&f), Err(Ok(Error::InvalidState)), "{name}");
+        assert_nothing_changed(&f, &before);
+    }
+    f.env.set_auths(&[]);
+    assert_eq!(f.release(), Err(Err(InvokeError::Abort)));
+    assert_nothing_changed(&f, &before);
+}
+
+#[test]
+fn dispute_resolution_distributes_exactly_the_deposit_and_is_terminal() {
+    for (to_client, to_professional) in [
+        (250_000_000, 0),
+        (0, 250_000_000),
+        (100_000_000, 150_000_000),
+    ] {
+        let f = locked_fixture();
+        f.client_contract
+            .open_dispute(&f.booking_id, &f.professional);
+        let admin = f.client_contract.get_admin();
+        assert_eq!(
+            f.client_contract
+                .try_resolve_dispute(&f.booking_id, &to_client, &to_professional),
+            Ok(Ok(()))
+        );
+        let topics: Vec<Val> = (
+            Symbol::new(&f.env, "dispute_resolved"),
+            f.booking_id.clone(),
+        )
+            .into_val(&f.env);
+        assert_eq!(
+            f.own_events(),
+            vec![
+                &f.env,
+                (
+                    f.contract_id.clone(),
+                    topics,
+                    to_professional.into_val(&f.env)
+                )
+            ]
+        );
+        let token = f.token_client();
+        assert_eq!(token.balance(&f.contract_id), 0);
+        assert_eq!(token.balance(&f.client), FUNDING - f.amount + to_client);
+        assert_eq!(token.balance(&f.professional), to_professional);
+        let stored = f.env.as_contract(&f.contract_id, || {
+            storage::get_booking(&f.env, &f.booking_id).unwrap()
+        });
+        assert_eq!(
+            stored.state,
+            if to_professional == 0 {
+                BookingState::Refunded
+            } else {
+                BookingState::Released
+            }
+        );
+        assert_eq!(stored.dispute_opener, Some(f.professional.clone()));
+        assert_eq!(stored.disputed_at, Some(NOW));
+        assert_eq!(
+            f.client_contract
+                .try_resolve_dispute(&f.booking_id, &to_client, &to_professional),
+            Err(Ok(Error::InvalidState))
+        );
+        // A different signer cannot use the admin-only entry, even after settlement.
+        f.env.set_auths(&[]);
+        assert_eq!(
+            f.client_contract
+                .try_resolve_dispute(&f.booking_id, &to_client, &to_professional),
+            Err(Err(InvokeError::Abort))
+        );
+        assert_eq!(f.client_contract.get_admin(), admin);
+    }
+}
+
+#[test]
+fn resolution_rejects_invalid_splits_before_any_transfer() {
+    let f = locked_fixture();
+    f.client_contract.open_dispute(&f.booking_id, &f.client);
+    let before = f.snapshot();
+    for (to_client, to_professional) in [(1, 1), (-1, f.amount + 1), (i128::MAX, 1)] {
+        assert_eq!(
+            f.client_contract
+                .try_resolve_dispute(&f.booking_id, &to_client, &to_professional),
+            Err(Ok(Error::InvalidResolutionAmounts))
+        );
+        assert_nothing_changed(&f, &before);
+    }
+}
+
+#[test]
+fn a_non_admin_signature_cannot_resolve_a_dispute() {
+    let f = locked_fixture();
+    f.client_contract.open_dispute(&f.booking_id, &f.client);
+    let before = f.snapshot();
+    f.env.mock_auths(&[MockAuth {
+        address: &f.client,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "resolve_dispute",
+            args: (f.booking_id.clone(), f.amount, 0_i128).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert_eq!(
+        f.client_contract
+            .try_resolve_dispute(&f.booking_id, &f.amount, &0),
+        Err(Err(InvokeError::Abort))
+    );
+    assert_nothing_changed(&f, &before);
+}
+
+#[test]
+fn dispute_entries_check_authorization_before_state() {
+    let f = locked_fixture();
+    f.client_contract.open_dispute(&f.booking_id, &f.client);
+    f.env.set_auths(&[]);
+    assert_eq!(
+        f.client_contract.try_open_dispute(&f.booking_id, &f.client),
+        Err(Err(InvokeError::Abort))
+    );
+    assert_eq!(
+        f.client_contract
+            .try_resolve_dispute(&f.booking_id, &f.amount, &0),
+        Err(Err(InvokeError::Abort))
+    );
+
+    f.env.mock_all_auths();
+    f.client_contract.withdraw_dispute(&f.booking_id);
+    f.env.set_auths(&[]);
+    assert_eq!(
+        f.client_contract
+            .try_resolve_dispute(&f.booking_id, &f.amount, &0),
+        Err(Err(InvokeError::Abort))
+    );
+    assert_eq!(
+        f.client_contract.try_withdraw_dispute(&f.booking_id),
+        Err(Err(InvokeError::Abort))
+    );
+}
+
+#[test]
+fn only_the_opener_can_withdraw_a_dispute_and_resolution_then_fails() {
+    let f = locked_fixture();
+    f.client_contract.open_dispute(&f.booking_id, &f.client);
+    let before = f.snapshot();
+    f.env.mock_auths(&[MockAuth {
+        address: &f.professional,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "withdraw_dispute",
+            args: (f.booking_id.clone(),).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert_eq!(
+        f.client_contract.try_withdraw_dispute(&f.booking_id),
+        Err(Err(InvokeError::Abort))
+    );
+    assert_nothing_changed(&f, &before);
+
+    f.env.mock_all_auths();
+    assert_eq!(
+        f.client_contract.try_withdraw_dispute(&f.booking_id),
+        Ok(Ok(()))
+    );
+    assert_eq!(
+        f.own_events(),
+        f.expected_event(Symbol::new(&f.env, "dispute_withdrawn"))
+    );
+    let stored = f.env.as_contract(&f.contract_id, || {
+        storage::get_booking(&f.env, &f.booking_id).unwrap()
+    });
+    assert_eq!(stored.state, BookingState::Locked);
+    assert_eq!(stored.dispute_opener, Some(f.client.clone()));
+    assert_eq!(stored.disputed_at, Some(NOW));
+    assert_eq!(f.token_client().balance(&f.contract_id), f.amount);
+    assert_eq!(
+        f.client_contract
+            .try_resolve_dispute(&f.booking_id, &f.amount, &0),
+        Err(Ok(Error::InvalidState))
+    );
+}
+
 // `require_auth` runs before the already-initialized check, so an unauthorized
 // second call fails on auth and never reveals that an admin exists.
 #[test]
@@ -337,6 +591,8 @@ fn booking_round_trips_through_the_storage_helper() {
         amount: 250_000_000_i128,
         cancel_deadline: 1_767_225_600_u64,
         state: BookingState::Locked,
+        dispute_opener: None,
+        disputed_at: None,
     };
 
     env.as_contract(&contract_id, || {
@@ -385,6 +641,8 @@ fn writes_extend_the_persistent_ttl_to_the_bump_window() {
         amount: 1_i128,
         cancel_deadline: 1_767_225_600_u64,
         state: BookingState::Locked,
+        dispute_opener: None,
+        disputed_at: None,
     };
 
     env.as_contract(&contract_id, || {
@@ -407,6 +665,7 @@ fn booking_state_discriminants_are_stable() {
     assert_eq!(BookingState::Locked as u32, 0);
     assert_eq!(BookingState::Released as u32, 1);
     assert_eq!(BookingState::Refunded as u32, 2);
+    assert_eq!(BookingState::Disputed as u32, 3);
 }
 
 // Error discriminants are part of the off-chain contract: they must not shift.
@@ -421,6 +680,8 @@ fn error_discriminants_are_stable() {
     assert_eq!(Error::InvalidDeadline as u32, 7);
     assert_eq!(Error::InvalidParties as u32, 8);
     assert_eq!(Error::TooEarly as u32, 9);
+    assert_eq!(Error::InvalidDisputeOpener as u32, 16);
+    assert_eq!(Error::InvalidResolutionAmounts as u32, 17);
     assert_eq!(Error::NoPendingAdmin as u32, 100);
     assert_eq!(Error::InvalidAdmin as u32, 101);
     assert_eq!(Error::Paused as u32, 102);
@@ -670,6 +931,8 @@ fn deposit_is_locked_and_the_balances_move() {
                 amount: f.amount,
                 cancel_deadline: f.cancel_deadline,
                 state: BookingState::Locked,
+                dispute_opener: None,
+                disputed_at: None,
             }
         );
     });
@@ -868,7 +1131,9 @@ fn create_booking_before_initialize_reports_not_initialized() {
     env.ledger().set_timestamp(NOW);
 
     let token_admin = Address::generate(&env);
-    let token = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
     let client = Address::generate(&env);
     StellarAssetClient::new(&env, &token).mint(&client, &1_000_000_000);
 
@@ -1129,6 +1394,8 @@ fn deposit_is_released_and_the_professional_is_paid() {
                 amount: f.amount,
                 cancel_deadline: f.cancel_deadline,
                 state: BookingState::Released,
+                dispute_opener: None,
+                disputed_at: None,
             }
         );
     });
@@ -1426,6 +1693,8 @@ fn assert_only_the_state_moved(f: &Fixture, state: BookingState) {
                 amount: f.amount,
                 cancel_deadline: f.cancel_deadline,
                 state,
+                dispute_opener: None,
+                disputed_at: None,
             }
         );
     });
