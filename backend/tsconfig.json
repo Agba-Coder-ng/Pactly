@@ -14,5 +14,5 @@
     "sourceMap": true,
     "noEmit": true
   },
-  "include": ["src", "test", "e2e"]
+  "include": ["src", "test", "e2e", "scripts"]
 }
