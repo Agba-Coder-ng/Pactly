@@ -2,8 +2,8 @@
 //!
 //! Events are the only way the rest of the system learns that money moved, so
 //! their names and payloads are a public contract: Epic 2's event worker reads
-//! them, and every story adds its event here rather than publishing ad hoc
-//! topics at a call site.
+//! them. Money and administrator changes publish named events here rather than
+//! ad hoc topics at call sites.
 //!
 //! The name is the reason; the state is the destination. `released` and
 //! `forfeited` both end with the professional holding the deposit and the
@@ -35,6 +35,38 @@ use crate::types::{Booking, BookingId, BookingState};
 /// The previous layout had no version topic. Decoders treat a missing version
 /// as that older layout and skip any version they do not recognise.
 pub const SCHEMA_V1: &str = "v1";
+
+#[contractevent(topics = ["admin_proposed"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposed {
+    #[topic]
+    pub admin: Address,
+    pub new_admin: Address,
+}
+
+#[contractevent(topics = ["admin_accepted"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminAccepted {
+    #[topic]
+    pub old_admin: Address,
+    pub new_admin: Address,
+}
+
+#[contractevent(topics = ["admin_cancelled"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminCancelled {
+    #[topic]
+    pub admin: Address,
+    pub proposed_admin: Address,
+}
+
+#[contractevent(topics = ["pause_changed"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseChanged {
+    #[topic]
+    pub admin: Address,
+    pub paused: bool,
+}
 
 /// A deposit is now held by the contract.
 ///
