@@ -22,7 +22,6 @@ const STATEMENTS: readonly string[] = [
     charged_fee INTEGER,
     state TEXT NOT NULL DEFAULT 'pending'
   )`,
-  `CREATE INDEX IF NOT EXISTS sponsor_submissions_day ON sponsor_submissions(day)`,
   `CREATE TABLE IF NOT EXISTS wallet_login_failures (
     bucket TEXT PRIMARY KEY,
     count INTEGER NOT NULL,
@@ -360,6 +359,8 @@ export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
   { name: "idx_webauthn_challenges_expires_at", sql: "ON webauthn_challenges(expires_at)" },
   // Admin audit log, newest first.
   { name: "idx_admin_decision_audit_decided_at", sql: "ON admin_decision_audit(decided_at DESC, id DESC)" },
+  // Issue #286: the daily sponsorship budget sum.
+  { name: "idx_sponsor_submissions_day", sql: "ON sponsor_submissions(day)" },
 ];
 
 /**

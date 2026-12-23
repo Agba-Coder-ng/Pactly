@@ -1088,4 +1088,6 @@ export const sponsorSubmissions = sqliteTable("sponsor_submissions", {
   reservedFee: integer("reserved_fee").notNull(),
   chargedFee: integer("charged_fee"),
   state: text("state").notNull().default("pending"),
-});
+}, (table) => [
+  index("idx_sponsor_submissions_day").on(table.day),
+]);
