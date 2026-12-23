@@ -1,5 +1,4 @@
 import { useState, type FormEvent } from "react";
-import { useSession } from "../../session/SessionProvider";
 import { Link } from "react-router";
 import { HourglassIcon, SealCheckIcon, StorefrontIcon, WarningCircleIcon } from "@phosphor-icons/react";
 
@@ -19,7 +18,7 @@ import { SignInPanel } from "../../components/SignInPanel";
 import { useFormatTry } from "../../components/TryAmount";
 import { currencyToUsdcSmallestUnit, usdcToCurrency } from "../../lib/money";
 import { formatSessionFormat } from "../../lib/sessionFormat";
-import { type Session } from "../../wallet";
+import { getSession, signOut, type Session } from "../../wallet";
 
 const SESSION_FORMATS = ["in_person", "video"] as const;
 
@@ -79,7 +78,7 @@ function formFromApplication(application: ProviderApplication, rate: string, dec
  * decides (Story 4.2).
  */
 export function ApplyPage() {
-  const { session, setSession, signOut } = useSession();
+  const [session, setSession] = useState<Session | undefined>(() => getSession());
 
   const categoriesQuery = useCategories();
   const applicationQuery = useOwnProviderApplication(session);
@@ -135,7 +134,6 @@ export function ApplyPage() {
         </ol>
         <SignInPanel
           onSignedIn={setSession}
-          onRateLimited={(waitMs) => setError(`Too many failed sign-in attempts. Please wait ${Math.ceil(waitMs / 1000)} second${Math.ceil(waitMs / 1000) !== 1 ? "s" : ""} before trying again.`)}
           intro="Sign in with your passkey — no email, no password, no wallet app. First time here? The same tap creates your account."
         />
       </div>

@@ -1,5 +1,4 @@
 import { useMemo, useState } from "react";
-import { useSession } from "../../session/SessionProvider";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import {
@@ -8,7 +7,9 @@ import {
   submitShopReport,
   unsaveShop,
   useIsShopSaved,
+  useOwnProviderProfile,
   usePublicProviderProfile,
+  useVerifiedSessionBookings,
 } from "../../api/hooks";
 import { ApiError } from "../../api/client";
 import { DepositPill } from "../../components/DepositPill";
@@ -18,7 +19,7 @@ import { TryAmount } from "../../components/TryAmount";
 import { providerPhotoSrc } from "../../lib/providerPhotos";
 import { formatSessionFormat } from "../../lib/sessionFormat";
 import { formatSlotDay, groupSlotsByDay } from "../../lib/time";
-import { type Session } from "../../wallet";
+import { getSession, type Session } from "../../wallet";
 
 /** `/providers/:id` -- a public profile, no sign-in required
  * (EXPERIENCE.md: "Discovery, search, profile viewing ... need no
@@ -27,7 +28,13 @@ import { type Session } from "../../wallet";
 export function ProviderProfilePage() {
   const { id } = useParams<{ id: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { session } = useSession();
+  const [session] = useState<Session | undefined>(() => getSession());
+  const { data: profile, isLoading, error } = usePublicProviderProfile(id, session?.token);
+  // The list behind the verified-session count is the shop owner's alone.
+  const { data: ownProfile } = useOwnProviderProfile(session);
+  const isOwner = ownProfile !== undefined && ownProfile.id === id;
+  const verifiedSessionsQuery = useVerifiedSessionBookings(isOwner ? session : undefined);
+  const [showVerifiedSessions, setShowVerifiedSessions] = useState(false);
   const { data: savedData, refetch: refetchSaved } = useIsShopSaved(id, session);
   const [savingState, setSavingState] = useState<"idle" | "saving" | "unsaving">("idle");
   const [saveNotice, setSaveNotice] = useState<string | undefined>();
@@ -214,6 +221,17 @@ export function ProviderProfilePage() {
         providerCancellationCount={profile.providerCancellationCount}
         photoSrc={providerPhotoSrc(profile.id)}
       />
+
+      {isOwner && (
+        <button
+          type="button"
+          className="button-ghost"
+          style={{ marginTop: "var(--space-4)" }}
+          onClick={() => setShowVerifiedSessions(true)}
+        >
+          See verified sessions
+        </button>
+      )}
 
       {profile.bookingsPaused && (
         <div className="banner banner--notice" style={{ marginTop: "var(--space-4)" }}>
