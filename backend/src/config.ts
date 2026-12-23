@@ -105,6 +105,13 @@ function optionalBoolean(name: string, fallback: boolean): boolean {
   throw new ConfigError(`Environment variable ${name} must be true or false, got "${raw}"`);
 }
 
+/** An optional path, resolved against backend/ when relative; `""` when unset. */
+function optionalPath(name: string): string {
+  const value = optional(name, "");
+  if (value === "") return "";
+  return isAbsolute(value) ? value : resolve(backendDir, value);
+}
+
 function databasePath(name: string): string {
   const value = required(name);
   return isAbsolute(value) ? value : resolve(backendDir, value);
@@ -208,6 +215,18 @@ export interface Config {
   trustlessWorkReconcileMinIntervalMs: number;
   /** Maximum `listEscrows` pages followed in one reconcile pass. */
   trustlessWorkListMaxPages: number;
+  /** Issue #263: where the runner writes rotating online backups. Empty
+   * (the default) turns scheduled backups off; a relative path is resolved
+   * against backend/. */
+  backupDir: string;
+  backupIntervalMinutes: number;
+  /** How many rotating backups to keep; older ones are pruned. */
+  backupKeep: number;
+  /** How often the runner re-checks the database's integrity (it is also
+   * checked once at startup). */
+  integrityCheckIntervalMinutes: number;
+  /** How long a write waits for another connection's lock (ms). */
+  sqliteBusyTimeoutMs: number;
   pactlySessionIdleSeconds: number;
 }
 
@@ -249,6 +268,11 @@ function loadConfig(): Config {
     trustlessWorkBreakerOpenMs: optionalPositiveInt("TRUSTLESS_WORK_BREAKER_OPEN_MS", 30_000),
     trustlessWorkReconcileMinIntervalMs: optionalPositiveInt("TRUSTLESS_WORK_RECONCILE_MIN_INTERVAL_MS", 15_000),
     trustlessWorkListMaxPages: optionalPositiveInt("TRUSTLESS_WORK_LIST_MAX_PAGES", 10),
+    backupDir: optionalPath("PACTLY_BACKUP_DIR"),
+    backupIntervalMinutes: optionalPositiveInt("PACTLY_BACKUP_INTERVAL_MINUTES", 60),
+    backupKeep: optionalPositiveInt("PACTLY_BACKUP_KEEP", 24),
+    integrityCheckIntervalMinutes: optionalPositiveInt("PACTLY_INTEGRITY_CHECK_INTERVAL_MINUTES", 360),
+    sqliteBusyTimeoutMs: optionalPositiveInt("PACTLY_SQLITE_BUSY_TIMEOUT_MS", 5_000),
     pactlySessionIdleSeconds: optionalPositiveInt("PACTLY_SESSION_IDLE_SECONDS", 30 * 24 * 60 * 60),
   };
 }

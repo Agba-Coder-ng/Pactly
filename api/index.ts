@@ -64,7 +64,7 @@ async function readBody(req: IncomingMessage): Promise<Buffer> {
 /** Opens the database at `path` once to migrate it, and seeds the demo
  * listings into a brand-new one. */
 async function setupDatabase(path: string): Promise<void> {
-  const database = openDatabase(path);
+  const database = openDatabase(path, { ephemeral: true });
   try {
     if ((await listCategories(database.db)).length === 0) {
       await seedDemoData(database.db, "[vercel]");
@@ -133,7 +133,7 @@ async function handle(store: ObjectStore, req: IncomingMessage, res: ServerRespo
       deadline: startedAt + config.maxDuration * 1000 - DEADLINE_MARGIN_MS,
       setup: setupDatabase,
       execute: async (databasePath) => {
-        const database = openDatabase(databasePath);
+        const database = openDatabase(databasePath, { ephemeral: true });
         try {
           bindTrustlessWorkCircuit(database.db);
           if (rewritten.pathname.includes("/bookings") || rewritten.pathname === "/api/health") {
