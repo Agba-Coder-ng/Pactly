@@ -1056,3 +1056,28 @@ export const escrowEvents = sqliteTable("escrow_events", {
 }, (table) => [
   index("idx_escrow_events_booking_wallet").on(table.bookingId, table.walletAddress),
 ]);
+
+/**
+ * Issue #264: one row per background job (`src/jobs/registry.ts`). The
+ * lease columns make sure only one instance runs a job at a time; the
+ * shared `nextRunAt` makes a job run once per interval across every
+ * instance, not once per instance; the rest is the job's history, shown
+ * by `GET /admin/jobs`. All times are epoch milliseconds.
+ */
+export const jobs = sqliteTable("jobs", {
+  name: text("name").primaryKey(),
+  /** The instance running the job right now, or null when free. */
+  leaseOwner: text("lease_owner"),
+  leaseExpiresAt: integer("lease_expires_at"),
+  /** The earliest time any instance may start the job again. */
+  nextRunAt: integer("next_run_at"),
+  lastStartedAt: integer("last_started_at"),
+  lastFinishedAt: integer("last_finished_at"),
+  lastSucceededAt: integer("last_succeeded_at"),
+  lastDurationMs: integer("last_duration_ms"),
+  lastError: text("last_error"),
+  lastErrorAt: integer("last_error_at"),
+  /** Failures since the last success; drives the backoff. */
+  consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+  runCount: integer("run_count").notNull().default(0),
+});
