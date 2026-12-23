@@ -395,6 +395,12 @@ export async function getBookingById(db: Db, id: string): Promise<BookingRow | u
   return rows[0];
 }
 
+/** Every booking id, oldest first -- the re-index snapshot pass walks this list. */
+export async function listBookingIds(db: Db): Promise<string[]> {
+  const rows = await db.select({ id: bookings.id }).from(bookings).orderBy(asc(bookings.id));
+  return rows.map((row) => row.id);
+}
+
 /** Story 3.6: every booking named in `ids`, in one query -- the admin
  * disputes list's own N+1 avoidance (same discipline as
  * `getEscrowLifecycleForBookings`). Empty input short-circuits to an empty
@@ -1114,6 +1120,36 @@ export function claimEscrowReconcileSync(db: DbOrTx, bookingId: string, now: num
       )
   `);
   return result.changes > 0;
+}
+
+/** Open native bookings whose contract entry the TTL keeper must keep alive:
+ * locked and disputed deposits. Terminal bookings are left to expire.
+ * Closest to expiry first (never observed before anything else), so a tick
+ * that hits its ceiling still reaches the entries that need it most. */
+export async function listOpenNativeBookings(db: Db, limit: number): Promise<BookingRow[]> {
+  return db
+    .select()
+    .from(bookings)
+    .where(inArray(bookings.escrowState, ["locked", "disputed"]))
+    .orderBy(sql`${bookings.escrowLiveUntil} IS NOT NULL`, asc(bookings.escrowLiveUntil), asc(bookings.id))
+    .limit(limit);
+}
+
+/** Records the last ledger-entry observation and, when an extension landed,
+ * its transaction hash. */
+export function recordTtlObservationSync(
+  db: DbOrTx,
+  bookingId: string,
+  values: { liveUntil: number | null; archived: boolean; extendTxHash?: string },
+): void {
+  db.update(bookings)
+    .set({
+      escrowLiveUntil: values.liveUntil,
+      escrowEntryArchived: values.archived,
+      ...(values.extendTxHash !== undefined ? { escrowExtendTxHash: values.extendTxHash } : {}),
+    })
+    .where(eq(bookings.id, bookingId))
+    .run();
 }
 
 /** Marks the time a booking's chain read and reconciliation completed. */

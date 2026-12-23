@@ -15,6 +15,7 @@
  */
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
+import type { AnchorFetchLike } from "./anchor/http.js";
 import type BetterSqlite3 from "better-sqlite3";
 
 import { config } from "./config.js";
@@ -25,7 +26,7 @@ import { buildJobRegistry, type JobDefinition } from "./jobs/registry.js";
 import { checkIntegrity, IntegrityCheckError, writeRotatingBackup } from "./db/maintenance.js";
 import { delayUntilNextAttempt, newOwnerId, nextRunDelay, runJobUnderLease, type SchedulerOptions } from "./jobs/scheduler.js";
 
-export { HOLD_EXPIRY_INTERVAL_MS, RECONCILER_INTERVAL_MS } from "./jobs/registry.js";
+export { ANCHOR_POLL_INTERVAL_MS, HOLD_EXPIRY_INTERVAL_MS, RECONCILER_INTERVAL_MS, TTL_KEEPER_INTERVAL_MS } from "./jobs/registry.js";
 
 function defaultLog(message: string): void {
   console.error(message);
@@ -38,6 +39,47 @@ function defaultLog(message: string): void {
  * `reconciler.ts` already enforce at the call level. */
 function defaultTrustlessWorkConfigComplete(): boolean {
   return Boolean(config.trustlessWorkApiUrl && config.trustlessWorkApiKey && config.trustlessWorkPlatformAddress);
+}
+
+/** Issue #219: the keeper only runs against the native contract, with an
+ * operations account to pay the fees. */
+function defaultTtlKeeperEnabled(): boolean {
+  return config.escrowProvider === "native" && Boolean(config.escrowOpsSecret && config.escrowContractId);
+}
+
+async function runLiveTtlKeeper(db: Db, log: (message: string) => void): Promise<void> {
+  const { runTtlKeeperOnce } = await import("./chain/ttl-keeper.js");
+  const live = await import("./chain/ttl-keeper-live.js");
+  await runTtlKeeperOnce({
+    db,
+    readEntries: live.liveReadEntries(config.escrowContractId),
+    restoreEntry: live.liveRestoreEntry(config.escrowContractId),
+    extendBooking: live.liveExtendBooking(config.escrowContractId),
+    extendInstance: live.liveExtendInstance(config.escrowContractId),
+    marginLedgers: config.ttlMarginLedgers,
+    batchSize: config.ttlBatchSize,
+    ceiling: config.ttlTickCeiling,
+    log,
+  });
+}
+
+/** Issue #226: the native contract's event worker and its reconciler
+ * against contract storage. Imported lazily: both talk to the RPC. */
+async function runLiveEventWorker(db: Db, log: (message: string) => void): Promise<void> {
+  const { runEventWorkerOnce } = await import("./chain/event-worker.js");
+  const { realFetchEvents } = await import("./chain/events.js");
+  await runEventWorkerOnce({ db, fetchEvents: realFetchEvents(), log });
+}
+
+async function runLiveNativeReconciler(db: Db, log: (message: string) => void): Promise<void> {
+  const { runNativeReconcilerOnce } = await import("./chain/reconciler.js");
+  const { liveReadNativeBookings } = await import("./chain/reconciler-live.js");
+  await runNativeReconcilerOnce({
+    db,
+    nativeContractId: config.escrowContractId,
+    readBookings: liveReadNativeBookings(config.escrowContractId),
+    log,
+  });
 }
 
 export interface StartRunnerOptions {
@@ -55,10 +97,22 @@ export interface StartRunnerOptions {
   /** Overrides the platform address `runReconcilerOnce` cross-checks every
    * row against -- defaults to `config.trustlessWorkPlatformAddress`. */
   reconcilerPlatformAddress?: string;
+  anchorPollIntervalMs?: number;
+  anchorFetch?: AnchorFetchLike;
+  ttlKeeperIntervalMs?: number;
+  /** Overrides the skip check. Defaults to native provider + ops secret + contract id. */
+  ttlKeeperEnabled?: () => boolean;
+  /** Replaces the keeper pass itself (tests only). */
+  runTtlKeeper?: () => Promise<void>;
   /** When set, reconcile only this booking instead of every open booking. */
   bookingId?: string;
   /** Skip the Trustless Work reconcile (breaker open, or min interval). */
   skipReconcile?: boolean;
+  eventWorkerIntervalMs?: number;
+  nativeReconcilerIntervalMs?: number;
+  /** Replace the chain passes themselves (tests only). */
+  runEventWorker?: () => Promise<void>;
+  runNativeReconciler?: () => Promise<void>;
   /** Replaces the registry's jobs (tests only: the registry is the one
    * place real jobs are declared). */
   jobs?: JobDefinition[];
@@ -151,7 +205,7 @@ function maintenanceJobs(maintenance: RunnerMaintenanceOptions | undefined, log:
 
 export interface RunnerHandle {
   /** Stops scheduling and resolves once any job that is running right now
-   * has finished or reached its timeout. Its leases are released. */
+   * has finished, reached its next batch boundary or timed out. Its leases are released. */
   stop: () => Promise<void>;
 }
 
@@ -170,8 +224,20 @@ function resolveRegistryJobs(db: Db, options: StartRunnerOptions, log: (message:
       ...(options.reconcilerPlatformAddress !== undefined ? { reconcilerPlatformAddress: options.reconcilerPlatformAddress } : {}),
       ...(options.reconcilerIntervalMs !== undefined ? { reconcilerIntervalMs: options.reconcilerIntervalMs } : {}),
       ...(options.holdExpiryIntervalMs !== undefined ? { holdExpiryIntervalMs: options.holdExpiryIntervalMs } : {}),
+      ...(options.anchorPollIntervalMs !== undefined ? { anchorPollIntervalMs: options.anchorPollIntervalMs } : {}),
+      ...(options.anchorFetch !== undefined ? { anchorFetch: options.anchorFetch } : {}),
+      ...(options.now !== undefined ? { now: options.now } : {}),
+      ...(options.ttlKeeperIntervalMs !== undefined ? { ttlKeeperIntervalMs: options.ttlKeeperIntervalMs } : {}),
+      ttlKeeperEnabled: options.ttlKeeperEnabled ?? defaultTtlKeeperEnabled,
+      runTtlKeeper: options.runTtlKeeper ?? (() => runLiveTtlKeeper(db, log)),
       ...(options.bookingId !== undefined ? { bookingId: options.bookingId } : {}),
       ...(options.skipReconcile !== undefined ? { skipReconcile: options.skipReconcile } : {}),
+      ...(options.eventWorkerIntervalMs !== undefined ? { eventWorkerIntervalMs: options.eventWorkerIntervalMs } : {}),
+      ...(options.nativeReconcilerIntervalMs !== undefined ? { nativeReconcilerIntervalMs: options.nativeReconcilerIntervalMs } : {}),
+      // Only the native adapter has a Pactly contract to read.
+      nativeContractId: config.escrowProvider === "native" ? config.escrowContractId : "",
+      runEventWorker: options.runEventWorker ?? (() => runLiveEventWorker(db, log)),
+      runNativeReconciler: options.runNativeReconciler ?? (() => runLiveNativeReconciler(db, log)),
     })
   );
 }
@@ -197,10 +263,10 @@ function schedulerOptions(options: StartRunnerOptions, log: (message: string) =>
 export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHandle {
   const log = options.log ?? defaultLog;
   const jobs = resolveJobs(db, options, log);
-  const scheduler = schedulerOptions(options, log);
+  let stopped = false;
+  const scheduler: SchedulerOptions = { ...schedulerOptions(options, log), isStopping: () => stopped };
   const timers = new Map<string, NodeJS.Timeout>();
   const running = new Set<Promise<void>>();
-  let stopped = false;
 
   function schedule(job: JobDefinition, delayMs: number, localFailures: number): void {
     if (stopped) return;

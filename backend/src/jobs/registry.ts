@@ -8,8 +8,10 @@
  */
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
+import type { AnchorFetchLike } from "../anchor/http.js";
 import type { Db } from "../db/client.js";
 import { runReconcilerOnce } from "../escrow/trustless-work/reconciler.js";
+import { pollAnchorTransfersOnce } from "../services/anchorPoller.js";
 import {
   bindTrustlessWorkCircuit,
   isTrustlessWorkCircuitBlocking,
@@ -29,7 +31,19 @@ export class LeaseLostError extends Error {
   }
 }
 
+/** Thrown by {@link JobContext.assertNotStopping} when the process is
+ * shutting down. Not a failure: the run ends early and is due again. */
+export class RunnerStoppingError extends Error {
+  constructor(jobName: string) {
+    super(`job "${jobName}" stopped early: the runner is shutting down`);
+    this.name = "RunnerStoppingError";
+  }
+}
+
 export interface JobContext {
+  /** Throws {@link RunnerStoppingError} once the runner is stopping. Call
+   * it between batches, never between a write and its bookkeeping. */
+  assertNotStopping(): void;
   /** Throws {@link LeaseLostError} if the lease was lost (taken over after
    * expiry, or this run timed out). Call it right before writing. */
   assertLease(): void;
@@ -56,11 +70,16 @@ export interface JobDefinition {
 
 /** The names of every job {@link buildJobRegistry} declares -- what the
  * admin listing reports as registered. */
-export const JOB_NAMES = ["reconciler", "hold-expiry"] as const;
+export const JOB_NAMES = ["reconciler", "hold-expiry", "anchor-poll", "ttl-keeper", "event-worker", "native-reconciler"] as const;
 export type JobName = (typeof JOB_NAMES)[number];
 
 export const RECONCILER_INTERVAL_MS = 15_000;
 export const HOLD_EXPIRY_INTERVAL_MS = 30_000;
+export const ANCHOR_POLL_INTERVAL_MS = 15_000;
+export const TTL_KEEPER_INTERVAL_MS = 60_000;
+/** Event worker cadence. The native reconciler runs slower than this. */
+export const EVENT_WORKER_INTERVAL_MS = 15_000;
+export const NATIVE_RECONCILER_INTERVAL_MS = 60_000;
 
 export interface JobRegistryDeps {
   db: Db;
@@ -70,10 +89,24 @@ export interface JobRegistryDeps {
   reconcilerPlatformAddress?: string;
   reconcilerIntervalMs?: number;
   holdExpiryIntervalMs?: number;
+  anchorPollIntervalMs?: number;
+  anchorFetch?: AnchorFetchLike;
+  now?: () => number;
+  ttlKeeperIntervalMs?: number;
+  /** Issue #219: whether the booking TTL keeper has what it needs. */
+  ttlKeeperEnabled?: () => boolean;
+  /** One keeper pass (`chain/ttl-keeper.ts`). */
+  runTtlKeeper?: () => Promise<void>;
   /** When set, reconcile only this booking instead of every open booking. */
   bookingId?: string;
   /** Skip the Trustless Work reconcile (breaker open, or min interval). */
   skipReconcile?: boolean;
+  eventWorkerIntervalMs?: number;
+  nativeReconcilerIntervalMs?: number;
+  /** The native escrow contract; empty leaves both chain jobs idle. */
+  nativeContractId?: string;
+  runEventWorker?: () => Promise<void>;
+  runNativeReconciler?: () => Promise<void>;
 }
 
 function definition(name: JobName, intervalMs: number, timeoutMs: number, run: JobDefinition["run"]): JobDefinition {
@@ -89,9 +122,9 @@ function definition(name: JobName, intervalMs: number, timeoutMs: number, run: J
   };
 }
 
-/** The two ticks the runner always had, unchanged in what they do: the
- * Trustless Work reconciler (skipped, logged once, while its config is
- * incomplete) and the hold-expiry double-sale sweep. */
+/** The runner ticks: the Trustless Work reconciler (skipped, logged once,
+ * while its config is incomplete), the hold-expiry double-sale sweep, and
+ * the anchor poll for open deposits and cash-outs. */
 export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
   const { db, log } = deps;
   let warnedConfigIncomplete = false;
@@ -120,6 +153,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
       // writes anything, so checking the lease after each read stops a
       // run that lost its lease before its first write.
       listEscrows: async (params) => {
+        context.assertNotStopping();
         const page = await deps.listEscrows(params);
         context.assertLease();
         return page;
@@ -138,6 +172,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
   });
 
   const holdExpiry = definition("hold-expiry", deps.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS, 30_000, (context) => {
+    context.assertNotStopping();
     context.assertLease();
     expireHolds(db, Math.floor(Date.now() / 1000), log);
     revokeIdlePactlySessions(db);
@@ -145,5 +180,55 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
     purgeExpiredIdempotencyResponses(db);
   });
 
-  return [reconciler, holdExpiry];
+  const anchorPoll = definition("anchor-poll", deps.anchorPollIntervalMs ?? ANCHOR_POLL_INTERVAL_MS, 60_000, async (context) => {
+    context.assertLease();
+    await pollAnchorTransfersOnce(db, {
+      ...(deps.anchorFetch ? { fetchImpl: deps.anchorFetch } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+    });
+  });
+
+
+  let warnedTtlKeeperSkipped = false;
+  // Several ledger reads and transactions per pass: give it a few minutes.
+  const ttlKeeper = definition("ttl-keeper", deps.ttlKeeperIntervalMs ?? TTL_KEEPER_INTERVAL_MS, 5 * 60_000, async (context) => {
+    if (!deps.runTtlKeeper || !deps.ttlKeeperEnabled?.()) {
+      if (!warnedTtlKeeperSkipped) {
+        log("[runner] ttl-keeper tick skipped: native adapter is not selected or operations account is not configured");
+        warnedTtlKeeperSkipped = true;
+      }
+      return;
+    }
+    warnedTtlKeeperSkipped = false;
+    context.assertLease();
+    await deps.runTtlKeeper();
+  });
+
+
+  const eventWorker = definition("event-worker", deps.eventWorkerIntervalMs ?? EVENT_WORKER_INTERVAL_MS, 60_000, async (context) => {
+    if (!deps.nativeContractId || !deps.runEventWorker) return;
+    context.assertLease();
+    await deps.runEventWorker();
+  });
+
+  let warnedNativeSkipped = false;
+  const nativeReconciler = definition(
+    "native-reconciler",
+    deps.nativeReconcilerIntervalMs ?? NATIVE_RECONCILER_INTERVAL_MS,
+    2 * 60_000,
+    async (context) => {
+      if (!deps.nativeContractId || !deps.runNativeReconciler) {
+        if (!warnedNativeSkipped) {
+          log("[runner] native reconciler tick skipped: ESCROW_PROVIDER is not native or ESCROW_CONTRACT_ID is empty");
+          warnedNativeSkipped = true;
+        }
+        return;
+      }
+      warnedNativeSkipped = false;
+      context.assertLease();
+      await deps.runNativeReconciler();
+    },
+  );
+
+  return [reconciler, holdExpiry, anchorPoll, ttlKeeper, eventWorker, nativeReconciler];
 }
