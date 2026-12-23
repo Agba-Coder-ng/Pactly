@@ -16,6 +16,8 @@ import { listJobStatus } from "./db/jobs.js";
 import { JOB_NAMES } from "./jobs/registry.js";
 import { cors } from "hono/cors";
 import type { Context, Next } from "hono";
+import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
+import { bodyLimit } from "hono/body-limit";
 
 import {
   beginMoneyAssertion,
@@ -49,9 +51,9 @@ import {
 import {
   PasskeyKitAccountError,
   PasskeyKitSubmitError,
-  sessionForPasskeyKitWallet,
   submitPasskeyKitXdr,
 } from "./auth/passkeyKit.js";
+import { beginWalletLogin, finishWalletLogin, WalletLoginError, type WalletLoginDeps } from "./auth/walletLogin.js";
 import { AccountFundingError, InvalidXdrError, NoCustodialAccountError } from "./custodial/errors.js";
 import { ensureAccountReady, ensureAccountReadyInBackground, type EnsureAccountReadyDeps } from "./custodial/funding.js";
 import { signXdrForWallet } from "./custodial/keys.js";
@@ -181,7 +183,7 @@ import {
   parseExportRange,
 } from "./services/bookingsExport.js";
 import { config } from "./config.js";
-import { applyRateLimits, type RateLimitSettings } from "./http/rateLimit.js";
+import { applyRateLimits, clientIp, defaultRateLimitStore, type RateLimitSettings } from "./http/rateLimit.js";
 import { DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
 import { listEscrowEventsForParties } from "./db/escrowEvents.js";
 
@@ -438,6 +440,8 @@ export interface CreateAppOptions {
    * `config` and share one process-wide store. A test passes its own
    * `store`/`now` so counts never leak between tests. */
   rateLimit?: Partial<RateLimitSettings>;
+  walletLoginDeps?: WalletLoginDeps;
+  walletLoginAvailable?: boolean;
 }
 
 export function createApp(db: Db, options: CreateAppOptions = {}): App {
@@ -642,34 +646,42 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
   });
 
-  app.post("/auth/passkey-kit/session", async (c) => {
-    const body = await c.req.json().catch(() => undefined);
-    const contractId = typeof body?.contractId === "string" ? body.contractId : undefined;
-    if (!contractId) {
-      return c.json({ code: "invalid_request", message: "contractId is required." }, 400);
+  app.on("POST", ["/auth/passkey-kit/session/options", "/auth/passkey-kit/session/verify"], bodyLimit({
+    maxSize: 16_384, onError: c => c.json({ code: "invalid_request", message: "Assertion is too large." }, 413),
+  }), async (c) => {
+    if (options.walletLoginAvailable === false) {
+      return c.json({ code: "WALLET_LOGIN_UNAVAILABLE", message: "Wallet login needs persistent storage." }, 503);
     }
-    // Issue #13: the browser's own Passkey Kit record is the only place the
-    // smart wallet's passkey public key exists, so it is recorded here, at
-    // session time, for the step-up assertion every money action requires.
-    const rawCredential: unknown = body?.credential;
-    const credential =
-      typeof rawCredential === "object" && rawCredential !== null &&
-      typeof (rawCredential as { id?: unknown }).id === "string" &&
-      typeof (rawCredential as { publicKey?: unknown }).publicKey === "string"
-        ? {
-            id: (rawCredential as { id: string }).id,
-            publicKey: (rawCredential as { publicKey: string }).publicKey,
-            transports: Array.isArray((rawCredential as { transports?: unknown }).transports)
-              ? ((rawCredential as { transports: unknown[] }).transports.filter((t): t is string => typeof t === "string"))
-              : undefined,
-          }
-        : undefined;
+    const body = await c.req.json().catch(() => null);
+    const contractId = typeof body?.contractId === "string" ? body.contractId : "";
+    const ip = clientIp(c, options.rateLimit?.trustProxy ?? config.trustProxy);
+    const store = options.rateLimit?.store ?? defaultRateLimitStore;
+    const now = (options.rateLimit?.now ?? Date.now)();
+    const window = store.hit(`wallet-login-request:${ip}`, 60_000, now);
+    if (window.count > 30) {
+      c.header("Retry-After", String(Math.max(1, Math.ceil((window.resetAtMs - now) / 1000))));
+      return c.json({ code: "RATE_LIMITED", message: "Wait before trying again." }, 429);
+    }
     try {
-      const session = await sessionForPasskeyKitWallet(db, contractId, credential);
+      if (c.req.path.endsWith("/options")) {
+        return c.json(await beginWalletLogin(db, contractId,
+          typeof body?.credentialId === "string" ? body.credentialId : "", ip, options.walletLoginDeps ?? {}));
+      }
+      const loginId = typeof body?.loginId === "string" ? body.loginId : "";
+      const response: unknown = body?.response;
+      if (!loginId || !response || typeof response !== "object") {
+        return c.json({ code: "invalid_request", message: "A sign-in challenge and assertion are required." }, 400);
+      }
+      const session = await finishWalletLogin(db, contractId, loginId, response as AuthenticationResponseJSON,
+        ip, options.walletLoginDeps ?? {});
       return c.json(session, 201);
     } catch (error) {
       if (error instanceof PasskeyKitAccountError) {
         return c.json({ code: "PASSKEY_KIT_ACCOUNT", message: error.message }, 400);
+      }
+      if (error instanceof WalletLoginError) {
+        if (error.retryAfter !== undefined) c.header("Retry-After", String(error.retryAfter));
+        return c.json({ code: "WALLET_LOGIN", message: error.message }, error.status);
       }
       throw error;
     }

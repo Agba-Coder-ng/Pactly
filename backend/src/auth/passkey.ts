@@ -244,7 +244,7 @@ export async function finishPasskeyLogin(
     throw new PasskeyInvalidError();
   }
   const credential = await getPasskeyCredentialById(db, credentialId);
-  if (!credential) {
+  if (!credential || credential.walletContract) {
     throw new PasskeyUnknownError();
   }
 
@@ -327,7 +327,7 @@ export async function finishPasskeyLoginWithLimit(
     credential.failuresResetAt,
   );
   if (failureCheck.overLimit) {
-    return { overLimit: true, waitMs: failureCheck.waitMs };
+    return { overLimit: true, waitMs: failureCheck.waitMs ?? 0 };
   }
 
   let verification;
@@ -345,7 +345,7 @@ export async function finishPasskeyLoginWithLimit(
         Number(new Date()),
       );
       if (newFailureCheck.overLimit) {
-        return { overLimit: true, waitMs: newFailureCheck.waitMs };
+        return { overLimit: true, waitMs: newFailureCheck.waitMs ?? 0 };
       }
     }
     throw error;

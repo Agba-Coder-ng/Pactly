@@ -46,7 +46,7 @@ import {
   type SingleReleaseMilestone,
 } from "@trustless-work/escrow-js";
 
-import { callTrustlessWork } from "./client.js";
+import { callTrustlessWork, TRUSTLESS_WORK_TIMEOUT_MS } from "./client.js";
 import { EscrowConfigError, EscrowRequestError } from "./errors.js";
 import { config } from "../../config.js";
 import {
@@ -494,6 +494,7 @@ export interface EscrowReadDeps {
   apiKey: string;
   platformId: string;
   platformAddress: string;
+  timeoutMs: number;
   listEscrows: (params: ListEscrowsParams) => Promise<ListEscrowsResponse>;
 }
 
@@ -502,6 +503,7 @@ function defaultReadDeps(overrides: Partial<EscrowReadDeps>): EscrowReadDeps {
   const apiKey = overrides.apiKey ?? config.trustlessWorkApiKey;
   const platformId = overrides.platformId ?? config.trustlessWorkPlatformId;
   const platformAddress = overrides.platformAddress ?? config.trustlessWorkPlatformAddress;
+  const timeoutMs = overrides.timeoutMs ?? TRUSTLESS_WORK_TIMEOUT_MS;
 
   let client: TrustlessWorkClient | undefined;
   const getClient = (): TrustlessWorkClient => {
@@ -517,7 +519,7 @@ function defaultReadDeps(overrides: Partial<EscrowReadDeps>): EscrowReadDeps {
           "reconciler (see .env.example).",
       );
     }
-    client ??= new TrustlessWorkClient({ baseURL: apiUrl, apiKey });
+    client ??= new TrustlessWorkClient({ baseURL: apiUrl, apiKey, timeoutMs });
     return client;
   };
 
@@ -526,6 +528,7 @@ function defaultReadDeps(overrides: Partial<EscrowReadDeps>): EscrowReadDeps {
     apiKey,
     platformId,
     platformAddress,
+    timeoutMs,
     listEscrows: overrides.listEscrows ?? ((params) => getClient().rest.listEscrows(params)),
   };
 }
