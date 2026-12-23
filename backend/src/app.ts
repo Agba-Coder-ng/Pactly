@@ -755,6 +755,9 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       return c.json({ code: "invalid_request", message: "Invalid passkey contract ID." }, 400);
     }
     const passkeyContractId = body.passkeyContractId as string | undefined;
+    if (!passkeyContractId && !(await getUserByWalletAddress(db, walletAddress))) {
+      return c.json({ code: "NO_CUSTODIAL_ACCOUNT", message: "No Pactly account holds this wallet." }, 404);
+    }
     try {
       const decision = await classifySigningRequest(
         db, walletAddress, unsignedXdr, passkeyContractId, localDepositDeps.tomlFetch ?? localDepositDeps.fetchImpl,
