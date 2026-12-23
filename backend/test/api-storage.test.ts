@@ -457,7 +457,7 @@ test("a recorded outcome that conflicts with the newer write is reported, record
   });
 });
 
-test("a storage outage after an external call fails the request and keeps its changes in the log", async () => {
+test("a storage outage after an external call fails the request and logs which tables changed, without row data", async () => {
   await withLocalServer(async (origin) => {
     const store = await seededStore();
     store.failPut = () => new Error("service unavailable");
@@ -477,7 +477,8 @@ test("a storage outage after an external call fails the request and keeps its ch
         }),
         (error: unknown) => error instanceof StateNotSavedError && !error.retryable,
       );
-      assert.ok(logged.some((line) => line.includes("category-lost-upload")), logged.join("\n"));
+      assert.ok(logged.some((line) => line.includes("categories(+1")), logged.join("\n"));
+      assert.ok(!logged.some((line) => line.includes("category-lost-upload")), logged.join("\n"));
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
