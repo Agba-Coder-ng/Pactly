@@ -13,18 +13,6 @@ import {
   QuoteStaleError,
 } from "../anchor/errors.js";
 import { type AnchorFetchLike } from "../anchor/http.js";
-
-/** Compares two anchor amounts as 2-decimal money: `"1250.0"` and
- * `"1250.00"` are the same price, `"1250.01"` is not. The anchor is free to
- * trim trailing zeros, so a plain string compare would refuse a perfectly
- * unchanged price. */
-function toTwoDecimalPlaces(amount: string): string {
-  const parsed = Number(amount);
-  if (!Number.isFinite(parsed)) {
-    return amount.trim();
-  }
-  return parsed.toFixed(2);
-}
 import {
   fetchSep6DepositLimits,
   fetchSep6Transaction,
@@ -43,7 +31,6 @@ import {
 } from "../anchor/sep38.js";
 import { accountHasUsdcTrustline } from "../anchor/trustline.js";
 import { resolveUsdcAsset } from "../anchor/usdc.js";
-import { accountHasUsdcTrustline } from "../anchor/trustline.js";
 import {
   extendHoldExpiresAt,
   setAnchorDeposit,
@@ -71,7 +58,6 @@ import {
   XdrMismatchError,
   getBookingForClient,
 } from "./booking.js";
-import { accountHasUsdcTrustline } from "../anchor/trustline.js";
 
 export { BookingEscrowStateError, BookingHoldExpiredError, BookingNotFoundError, XdrMismatchError } from "./booking.js";
 
@@ -270,6 +256,12 @@ export interface LocalDepositView {
   sandbox: boolean;
   stale?: boolean;
   reason?: string;
+  amountIn?: string;
+  amountOut?: string;
+  amountFee?: string;
+  amountInAsset?: string;
+  amountOutAsset?: string;
+  amountFeeAsset?: string;
 }
 
 function toView(booking: BookingRow, extras: { stale?: boolean; reason?: string } = {}): LocalDepositView {
@@ -285,6 +277,12 @@ function toView(booking: BookingRow, extras: { stale?: boolean; reason?: string 
     sandbox: isSandboxAnchor(),
     stale: extras.stale,
     reason: extras.reason ?? (status === "failed" ? "The transfer did not go through. You can try again or pay with your wallet." : undefined),
+    amountIn: booking.anchorDepositAmountIn ?? undefined,
+    amountOut: booking.anchorDepositAmountOut ?? undefined,
+    amountFee: booking.anchorDepositAmountFee ?? undefined,
+    amountInAsset: booking.anchorDepositAmountInAsset ?? undefined,
+    amountOutAsset: booking.anchorDepositAmountOutAsset ?? undefined,
+    amountFeeAsset: booking.anchorDepositAmountFeeAsset ?? undefined,
   };
 }
 
@@ -367,6 +365,11 @@ async function persistOpened(
     bankDetailsJson: snapshotBankDetails(opened.bankDetails),
     expiresAt: parseExpiresAt(opened.expiresAt, nowMs) ?? null,
     amountIn: opened.amountIn ?? null,
+    amountOut: null,
+    amountFee: null,
+    amountInAsset: null,
+    amountOutAsset: null,
+    amountFeeAsset: null,
     updatedAt: Math.floor(nowMs / 1000),
   });
   if (!stored) {
@@ -532,6 +535,11 @@ export async function pollLocalDeposit(
       bankDetailsJson: booking.anchorDepositBankDetails ?? snapshotBankDetails(tx.bankDetails),
       expiresAt: parseExpiresAt(tx.expiresAt, nowMs) ?? booking.anchorDepositExpiresAt,
       amountIn: tx.amountIn ?? booking.anchorDepositAmountIn,
+      amountOut: tx.amountOut ?? booking.anchorDepositAmountOut,
+      amountFee: tx.amountFee ?? booking.anchorDepositAmountFee,
+      amountInAsset: tx.amountInAsset ?? booking.anchorDepositAmountInAsset,
+      amountOutAsset: tx.amountOutAsset ?? booking.anchorDepositAmountOutAsset,
+      amountFeeAsset: tx.amountFeeAsset ?? booking.anchorDepositAmountFeeAsset,
       updatedAt: nowSeconds,
     });
     if (ui === "waiting" || ui === "paying" || ui === "needs_trustline") {

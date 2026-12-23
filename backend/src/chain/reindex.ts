@@ -45,7 +45,7 @@ export interface OnChainBooking {
   token: string;
   amount: string;
   cancelDeadline: number;
-  state: "Locked" | "Released" | "Refunded";
+  state: "Locked" | "Released" | "Refunded" | "Disputed";
 }
 
 export type ReadBooking = (bookingId: string) => Promise<OnChainBooking | undefined>;
@@ -84,9 +84,16 @@ function defaultLog(message: string): void {
 }
 
 function escrowStateForChain(state: OnChainBooking["state"]): EscrowState {
-  if (state === "Locked") return "locked";
-  if (state === "Released") return "released";
-  return "refunded";
+  switch (state) {
+    case "Locked":
+      return "locked";
+    case "Released":
+      return "released";
+    case "Refunded":
+      return "refunded";
+    case "Disputed":
+      return "disputed";
+  }
 }
 
 export function parseReindexArgs(argv: string[]): {
@@ -162,12 +169,23 @@ export async function runReindex(options: ReindexOptions): Promise<ReindexSummar
   };
 
   // A stored progress row means the previous invocation was interrupted.
-  // Continue from it rather than restarting, whether or not `--resume` was
-  // passed -- the flag is accepted for the usage text, but the stored row
-  // is what makes a second invocation continue.
+  // It is continued only on `--resume`, and only for the same contract and
+  // start ledger; otherwise the run stops instead of silently using the
+  // stored values in place of the ones asked for.
   let progress: ReindexProgressRow | undefined;
   if (!dryRun) {
     progress = await getReindexProgress(options.db);
+  }
+  if (progress && !options.resume) {
+    throw new ReindexUsageError(
+      `An interrupted run from ledger ${progress.startLedger} is stored. Pass --resume to continue it.`,
+    );
+  }
+  if (progress && (progress.contractId !== options.contractId || progress.startLedger !== options.startLedger)) {
+    throw new ReindexUsageError(
+      `The stored run is for contract ${progress.contractId} from ledger ${progress.startLedger}; ` +
+        "resume it with the same --contract-id and --start-ledger.",
+    );
   }
 
   const startLedger = progress?.startLedger ?? options.startLedger;

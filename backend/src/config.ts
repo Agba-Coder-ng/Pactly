@@ -105,6 +105,13 @@ function optionalBoolean(name: string, fallback: boolean): boolean {
   throw new ConfigError(`Environment variable ${name} must be true or false, got "${raw}"`);
 }
 
+/** An optional path, resolved against backend/ when relative; `""` when unset. */
+function optionalPath(name: string): string {
+  const value = optional(name, "");
+  if (value === "") return "";
+  return isAbsolute(value) ? value : resolve(backendDir, value);
+}
+
 function databasePath(name: string): string {
   const value = required(name);
   return isAbsolute(value) ? value : resolve(backendDir, value);
@@ -177,19 +184,38 @@ export interface Config {
   /** Every origin a passkey ceremony may be completed from (scheme + host
    * + port) -- `http://localhost:5173` in dev; a comma list is allowed. */
   passkeyRpOrigins: string[];
-  /** OpenZeppelin Channels relayer (Passkey Kit). Empty = fee-bump locally. */
-  passkeyRelayerBaseUrl: string;
-  passkeyRelayerApiKey: string;
+  passkeyWalletWasmHash: string;
+  passkeyDeployFactory: string;
+  passkeySponsoredCalls: string[];
+  passkeySponsorSecret: string;
+  passkeySponsorMaxFee: number;
+  passkeySponsorDailyBudget: number;
+  rateLimitSponsorDeployMax: number;
+  rateLimitSponsorWalletMax: number;
   /** Per-IP request limits (`http/rateLimit.ts`). Discovery covers the
    * public browse/search/profile reads; booking covers `/bookings/...` and
    * `/me/bookings`, with a higher default because a booking page polls. */
   rateLimitWindowSeconds: number;
+  idempotencyRetentionSeconds: number;
   rateLimitDiscoveryMax: number;
   rateLimitBookingMax: number;
   /** Take the client IP from `X-Forwarded-For`. Defaults on under Vercel
    * (which overwrites that header) and off elsewhere, where a client could
    * set it to anything. */
   trustProxy: boolean;
+  /** Issue #263: where the runner writes rotating online backups. Empty
+   * (the default) turns scheduled backups off; a relative path is resolved
+   * against backend/. */
+  backupDir: string;
+  backupIntervalMinutes: number;
+  /** How many rotating backups to keep; older ones are pruned. */
+  backupKeep: number;
+  /** How often the runner re-checks the database's integrity (it is also
+   * checked once at startup). */
+  integrityCheckIntervalMinutes: number;
+  /** How long a write waits for another connection's lock (ms). */
+  sqliteBusyTimeoutMs: number;
+  pactlySessionIdleSeconds: number;
 }
 
 function loadConfig(): Config {
@@ -211,12 +237,25 @@ function loadConfig(): Config {
     friendbotUrl: optional("FRIENDBOT_URL", "https://friendbot.stellar.org"),
     passkeyRpId: optional("PACTLY_RP_ID", "localhost"),
     passkeyRpOrigins: optionalList("PACTLY_RP_ORIGIN", "http://localhost:5173"),
-    passkeyRelayerBaseUrl: optional("PASSKEY_RELAYER_BASE_URL", ""),
-    passkeyRelayerApiKey: optional("PASSKEY_RELAYER_API_KEY", ""),
+    passkeyWalletWasmHash: optional("PASSKEY_WALLET_WASM_HASH", "97ce047884106b1c6c3bb40b8973cc48db1c4dad95c9e20462bf2c701daa764e").toLowerCase(),
+    passkeyDeployFactory: optional("PASSKEY_DEPLOY_FACTORY", "GC2C7AWLS2FMFTQAHW3IBUB4ZXVP4E37XNLEF2IK7IVXBB6CMEPCSXFO"),
+    passkeySponsoredCalls: optionalList("PASSKEY_SPONSORED_CALLS", ""),
+    passkeySponsorSecret: optional("PASSKEY_SPONSOR_SECRET", ""),
+    passkeySponsorMaxFee: optionalPositiveInt("PASSKEY_SPONSOR_MAX_FEE", 5_000_000),
+    passkeySponsorDailyBudget: optionalPositiveInt("PASSKEY_SPONSOR_DAILY_BUDGET", 100_000_000),
+    rateLimitSponsorDeployMax: optionalPositiveInt("PACTLY_RATE_LIMIT_SPONSOR_IP_MAX", 6),
+    rateLimitSponsorWalletMax: optionalPositiveInt("PACTLY_RATE_LIMIT_SPONSOR_WALLET_MAX", 12),
     rateLimitWindowSeconds: optionalPositiveInt("PACTLY_RATE_LIMIT_WINDOW_SECONDS", 60),
+    idempotencyRetentionSeconds: optionalPositiveInt("PACTLY_IDEMPOTENCY_RETENTION_SECONDS", 86400),
     rateLimitDiscoveryMax: optionalPositiveInt("PACTLY_RATE_LIMIT_DISCOVERY_MAX", 120),
     rateLimitBookingMax: optionalPositiveInt("PACTLY_RATE_LIMIT_BOOKING_MAX", 300),
     trustProxy: optionalBoolean("PACTLY_TRUST_PROXY", process.env.VERCEL === "1"),
+    backupDir: optionalPath("PACTLY_BACKUP_DIR"),
+    backupIntervalMinutes: optionalPositiveInt("PACTLY_BACKUP_INTERVAL_MINUTES", 60),
+    backupKeep: optionalPositiveInt("PACTLY_BACKUP_KEEP", 24),
+    integrityCheckIntervalMinutes: optionalPositiveInt("PACTLY_INTEGRITY_CHECK_INTERVAL_MINUTES", 360),
+    sqliteBusyTimeoutMs: optionalPositiveInt("PACTLY_SQLITE_BUSY_TIMEOUT_MS", 5_000),
+    pactlySessionIdleSeconds: optionalPositiveInt("PACTLY_SESSION_IDLE_SECONDS", 30 * 24 * 60 * 60),
   };
 }
 

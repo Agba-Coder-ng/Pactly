@@ -12,7 +12,7 @@ import { runReindex, parseReindexArgs, REINDEX_USAGE, main } from "../src/chain/
 import { getBookingById } from "../src/db/bookings.js";
 import { getCursor, setCursor } from "../src/db/cursor.js";
 import { getProcessedEvent } from "../src/db/processedEvents.js";
-import { getReindexProgress } from "../src/db/reindexProgress.js";
+import { getReindexProgress, setReindexProgress } from "../src/db/reindexProgress.js";
 import type { FetchEvents } from "../src/chain/events.js";
 import type { OnChainBooking, ReadBooking } from "../src/chain/reindex.js";
 import { closeDatabase, fakeChainEvent, openTestDatabase, seedBooking } from "./helpers.js";
@@ -146,6 +146,34 @@ test("a resumed run continues from stored progress after an interruption between
     assert.equal((await getBookingById(result.db, secondId))?.escrowState, "locked");
     assert.equal(summary.applied, 1);
     assert.equal(await getCursor(result.db), "page-2");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a stored run is continued only with --resume and for the same contract and start ledger", async () => {
+  const result = openTestDatabase();
+  try {
+    await setReindexProgress(result.db, {
+      startLedger: 10,
+      phase: "events",
+      cursor: "page-1",
+      lastBookingId: null,
+      contractId: CONTRACT_ID,
+      latestLedger: 20,
+      oldestLedger: 1,
+    });
+    const base = {
+      db: result.db,
+      contractId: CONTRACT_ID,
+      configuredContractId: CONTRACT_ID,
+      fetchEvents: (async () => ({ events: [], cursor: "page-1" })) as FetchEvents,
+      readBooking: async () => undefined,
+      getLedgerWindow: windowOf(20, 1),
+    };
+    await assert.rejects(() => runReindex({ ...base, startLedger: 10 }), /--resume/);
+    await assert.rejects(() => runReindex({ ...base, startLedger: 5, resume: true }), /same --contract-id and --start-ledger/);
+    await runReindex({ ...base, startLedger: 10, resume: true });
   } finally {
     closeDatabase(result);
   }

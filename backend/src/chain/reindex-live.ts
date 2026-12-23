@@ -79,10 +79,26 @@ function liveReadBooking(server: rpc.Server, contractId: string): ReadBooking {
       token: string;
       amount: bigint;
       cancel_deadline: bigint;
-      state: number | string;
+      state: unknown;
     };
     return decodeBooking(native);
   };
+}
+
+const BOOKING_STATES = ["Locked", "Released", "Refunded", "Disputed"] as const;
+
+/** `BookingState` is a `u32` enum on chain (`Locked = 0` .. `Disputed = 3`).
+ * Anything else is refused, so a layout this code does not know is reported
+ * as unreadable instead of being recorded as a settled booking. */
+function bookingStateFromNative(value: unknown): OnChainBooking["state"] {
+  const raw = Array.isArray(value) && value.length === 1 ? value[0] : value;
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw < BOOKING_STATES.length) {
+    return BOOKING_STATES[raw]!;
+  }
+  if (typeof raw === "string" && (BOOKING_STATES as readonly string[]).includes(raw)) {
+    return raw as OnChainBooking["state"];
+  }
+  throw new Error(`unknown on-chain booking state ${JSON.stringify(raw)}`);
 }
 
 function decodeBooking(native: {
@@ -91,14 +107,9 @@ function decodeBooking(native: {
   token: string;
   amount: bigint;
   cancel_deadline: bigint;
-  state: number | string;
+  state: unknown;
 }): OnChainBooking {
-  const state =
-    native.state === 0 || native.state === "Locked"
-      ? "Locked"
-      : native.state === 1 || native.state === "Released"
-        ? "Released"
-        : "Refunded";
+  const state = bookingStateFromNative(native.state);
   return {
     client: String(native.client),
     professional: String(native.professional),
