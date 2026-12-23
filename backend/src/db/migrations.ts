@@ -23,7 +23,6 @@ const STATEMENTS: readonly string[] = [
     expires_at INTEGER NOT NULL,
     PRIMARY KEY (wallet_address, key)
   )`,
-  `CREATE INDEX IF NOT EXISTS idempotency_responses_expiry ON idempotency_responses (expires_at)`,
   `CREATE TABLE IF NOT EXISTS categories (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -355,6 +354,8 @@ export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
   { name: "idx_webauthn_challenges_expires_at", sql: "ON webauthn_challenges(expires_at)" },
   // Admin audit log, newest first.
   { name: "idx_admin_decision_audit_decided_at", sql: "ON admin_decision_audit(decided_at DESC, id DESC)" },
+  // Issue #229: the purge of expired idempotency responses.
+  { name: "idx_idempotency_responses_expires_at", sql: "ON idempotency_responses(expires_at)" },
 ];
 
 /**

@@ -26,7 +26,10 @@ export const idempotencyResponses = sqliteTable("idempotency_responses", {
   status: integer("status"),
   responseBody: text("response_body"),
   expiresAt: integer("expires_at").notNull(),
-}, (table) => [primaryKey({ columns: [table.walletAddress, table.key] })]);
+}, (table) => [
+  primaryKey({ columns: [table.walletAddress, table.key] }),
+  index("idx_idempotency_responses_expires_at").on(table.expiresAt),
+]);
 
 /** Initial set: therapy and wellbeing, education and lessons, consulting,
  * fitness and beauty (PRD Data Model Additions). Story 5.8: admin can hide
