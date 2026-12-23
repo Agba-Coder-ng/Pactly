@@ -1100,3 +1100,16 @@ export const walletLoginFailures = sqliteTable("wallet_login_failures", {
   blockedUntil: integer("blocked_until").notNull(),
   expiresAt: integer("expires_at").notNull(),
 });
+
+export const sponsorSubmissions = sqliteTable("sponsor_submissions", {
+  id: text("id").primaryKey(),
+  day: text("day").notNull(),
+  classification: text("classification").notNull(),
+  caller: text("caller").notNull(),
+  hash: text("hash").notNull(),
+  reservedFee: integer("reserved_fee").notNull(),
+  chargedFee: integer("charged_fee"),
+  state: text("state").notNull().default("pending"),
+}, (table) => [
+  index("idx_sponsor_submissions_day").on(table.day),
+]);
