@@ -12,6 +12,12 @@
 import type { Database } from "better-sqlite3";
 
 const STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS wallet_login_failures (
+    bucket TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    blocked_until INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS categories (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -713,6 +719,22 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "client_reminder_silenced")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_reminder_silenced INTEGER NOT NULL DEFAULT 0`);
   }
+  if (!hasColumn(sqlite, "webauthn_challenges", "wallet_contract")) {
+    sqlite.exec("ALTER TABLE webauthn_challenges ADD COLUMN wallet_contract TEXT");
+  }
+  if (!hasColumn(sqlite, "webauthn_challenges", "credential_id")) {
+    sqlite.exec("ALTER TABLE webauthn_challenges ADD COLUMN credential_id TEXT");
+  }
+  if (!hasColumn(sqlite, "passkey_credentials", "failed_attempts")) {
+    sqlite.exec("ALTER TABLE passkey_credentials ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!hasColumn(sqlite, "passkey_credentials", "failures_reset_at")) {
+    sqlite.exec("ALTER TABLE passkey_credentials ADD COLUMN failures_reset_at INTEGER");
+  }
+  if (!hasColumn(sqlite, "passkey_credentials", "wallet_contract")) {
+    sqlite.exec("ALTER TABLE passkey_credentials ADD COLUMN wallet_contract TEXT");
+  }
+
   // Issue #261: last, so every column an index names already exists on a
   // database created before that column did.
   createIndexes(sqlite);
