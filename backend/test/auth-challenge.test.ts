@@ -224,7 +224,10 @@ test("verifyPactlyJwt rejects tampered and expired JWTs", async () => {
   assert.ok(tamperedError instanceof PactlyJwtError);
   assert.ok(expiredError instanceof PactlyJwtError);
   assert.equal((tamperedError as Error).name, (expiredError as Error).name);
-  assert.notEqual((tamperedError as Error).message, (expiredError as Error).message);
+  // Same message either way; only an expired token carries the jose cause
+  // that `requirePactlyAuth` turns into `session_expired`.
+  assert.ok((expiredError as Error).cause);
+  assert.equal((tamperedError as Error).cause, undefined);
 });
 
 test("verifyPactlyJwt rejects a missing token", async () => {

@@ -9,7 +9,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
 import { openDatabase, closeDatabase as closeOpenDatabase, type OpenDatabaseResult } from "../src/db/client.js";
-import { issuePactlyJwt, type PactlyJwtOptions } from "../src/auth/challenge.js";
+import type { PactlyJwtOptions } from "../src/auth/challenge.js";
 
 export type { OpenDatabaseResult };
 import { availabilitySlots, categories, type BalanceState } from "../src/db/schema.js";
@@ -50,8 +50,23 @@ export function closeDatabase(result: OpenDatabaseResult): void {
 }
 
 /** A Pactly JWT backed by a live session row in every open test database. */
+/** The session {@link sessionJwt} records for a wallet unless told
+ * otherwise, so a money assertion can name the same one. */
+export function testSessionId(walletAddress: string): string {
+  return `test-session-${walletAddress}`;
+}
+
+/** A money assertion bound to the wallet's {@link testSessionId}. */
+export async function sessionAssertion(
+  walletAddress: string,
+  options: Parameters<typeof import("../src/auth/assertion.js").issueMoneyAssertionToken>[1] = {},
+): Promise<string> {
+  const { issueMoneyAssertionToken } = await import("../src/auth/assertion.js");
+  return issueMoneyAssertionToken(walletAddress, { sessionId: testSessionId(walletAddress), ...options });
+}
+
 export async function sessionJwt(walletAddress: string, options: PactlyJwtOptions = {}): Promise<string> {
-  const sessionId = options.sessionId ?? randomUUID();
+  const sessionId = options.sessionId ?? testSessionId(walletAddress);
   const now = Date.now();
   for (const result of openTestDatabases) {
     if (!result.sqlite.open) {
@@ -63,6 +78,9 @@ export async function sessionJwt(walletAddress: string, options: PactlyJwtOption
         VALUES (?, ?, ?, ?, 'test', ?)`)
       .run(sessionId, walletAddress, now, now, randomBytes(16).toString("hex"));
   }
+  // Imported here, not at the top: `challenge.ts` reads the config, which a
+  // test file sets up only after importing this module.
+  const { issuePactlyJwt } = await import("../src/auth/challenge.js");
   return issuePactlyJwt(walletAddress, { ...options, sessionId });
 }
 

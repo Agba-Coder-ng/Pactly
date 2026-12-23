@@ -46,7 +46,7 @@ test("session routes rotate, list, revoke and reject pre-change access tokens", 
     assert.equal(deleted.status, 200);
     assert.equal((await app.request("/me/sessions", { headers: { authorization: `Bearer ${second.token}` } })).status, 401);
 
-    const legacy = await sessionJwt(wallet);
+    const legacy = await issuePactlyJwt(wallet);
     assert.equal((await app.request("/me/sessions", { headers: { authorization: `Bearer ${legacy}` } })).status, 401);
     const signedOut = await app.request("/auth/sign-out", { method: "POST", headers });
     assert.equal(signedOut.status, 200);

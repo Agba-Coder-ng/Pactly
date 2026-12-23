@@ -7,7 +7,7 @@
  * token. One assertion per wallet, five minutes, no exceptions.
  */
 import "./testConfigEnv.js";
-import { sessionJwt } from "./helpers.js";
+import { sessionAssertion, sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -100,7 +100,7 @@ test("release refuses a missing, stale, future-skewed, or other-wallet assertion
     assert.equal(missing.status, 403);
     assert.equal(((await missing.json()) as { code: string }).code, "ASSERTION_REQUIRED");
 
-    const staleToken = await issueMoneyAssertionToken(seed.providerWalletAddress, {
+    const staleToken = await sessionAssertion(seed.providerWalletAddress, {
       now: new Date(Date.now() - (MONEY_ASSERTION_TTL_SECONDS + 60) * 1000),
     });
     const stale = await release(app, seed.bookingId, seed.providerWalletAddress, staleToken);
@@ -109,7 +109,7 @@ test("release refuses a missing, stale, future-skewed, or other-wallet assertion
 
     // A clock more than five minutes ahead is a rejection too, not a
     // longer-lived confirmation.
-    const futureToken = await issueMoneyAssertionToken(seed.providerWalletAddress, {
+    const futureToken = await sessionAssertion(seed.providerWalletAddress, {
       now: new Date(Date.now() + (MONEY_ASSERTION_TTL_SECONDS + 60) * 1000),
     });
     const future = await release(app, seed.bookingId, seed.providerWalletAddress, futureToken);
@@ -118,12 +118,12 @@ test("release refuses a missing, stale, future-skewed, or other-wallet assertion
 
     // The assertion is for the wallet that owns the action, never just any
     // wallet with a session.
-    const otherWalletToken = await issueMoneyAssertionToken(seed.clientWalletAddress);
+    const otherWalletToken = await sessionAssertion(seed.clientWalletAddress);
     const wrongWallet = await release(app, seed.bookingId, seed.providerWalletAddress, otherWalletToken);
     assert.equal(wrongWallet.status, 403);
     assert.equal(((await wrongWallet.json()) as { code: string }).code, "ASSERTION_STALE");
 
-    const freshToken = await issueMoneyAssertionToken(seed.providerWalletAddress);
+    const freshToken = await sessionAssertion(seed.providerWalletAddress);
     const accepted = await release(app, seed.bookingId, seed.providerWalletAddress, freshToken);
     assert.equal(accepted.status, 200);
     assert.equal(((await accepted.json()) as { txHash: string }).txHash, "release-tx-hash");
