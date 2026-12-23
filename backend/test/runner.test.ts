@@ -495,7 +495,7 @@ test("GET /admin/jobs lists the job table to an admin and 404s for anyone else",
       const allowed = await app.request("/admin/jobs", { headers: { authorization: `Bearer ${await sessionJwt(admin)}` } });
       assert.equal(allowed.status, 200);
       const body = (await allowed.json()) as { jobs: Array<{ name: string; runCount: number; registered: boolean }> };
-      assert.deepEqual(body.jobs.map((row) => row.name), ["hold-expiry", "reconciler"]);
+      assert.deepEqual(body.jobs.map((row) => row.name), ["hold-expiry", "reconciler", "ttl-keeper"]);
       assert.equal(body.jobs[0]!.runCount, 1);
       const refused = await app.request("/admin/jobs", { headers: { authorization: `Bearer ${await sessionJwt("GSOMEONEELSE")}` } });
       assert.equal(refused.status, 404);
