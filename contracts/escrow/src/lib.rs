@@ -10,6 +10,8 @@
 //! Story 1.5 extends the same `#[contractimpl]` block with the three ways a
 //! booking ends without that confirmation — `cancel_by_professional`,
 //! `cancel_by_client` and `claim_no_show` — each signed by the party it serves.
+//! An administrator can propose and cancel a successor; only the proposed
+//! address can accept. The administrator can also pause new deposits.
 
 pub mod error;
 pub mod events;
@@ -42,6 +44,12 @@ const SETTLEMENT_MARGIN_SECONDS: u64 = 30 * 86_400;
 const MAX_DEADLINE_AHEAD_SECONDS: u64 =
     storage::BUMP_LEDGERS as u64 * LEDGER_CLOSE_SECONDS - SETTLEMENT_MARGIN_SECONDS;
 
+/// How many times a locked booking may move through [`EscrowContract::reschedule`].
+///
+/// A cap keeps a booking from being rolled forward forever while the deposit
+/// stays locked, and it bounds how often both parties have to re-sign.
+pub const MAX_RESCHEDULES: u32 = 3;
+
 #[contract]
 pub struct EscrowContract;
 
@@ -70,6 +78,73 @@ impl EscrowContract {
         storage::get_admin(&env)
     }
 
+    /// Propose a replacement administrator. A later proposal replaces this one.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        let admin = storage::get_admin(&env)?;
+        admin.require_auth();
+
+        if new_admin == admin || new_admin == env.current_contract_address() {
+            return Err(Error::InvalidAdmin);
+        }
+
+        storage::set_pending_admin(&env, &new_admin);
+        events::AdminProposed { admin, new_admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Accept the role using the pending administrator's own authorization.
+    pub fn accept_admin(env: Env) -> Result<(), Error> {
+        let new_admin = storage::get_pending_admin(&env).ok_or(Error::NoPendingAdmin)?;
+        new_admin.require_auth();
+
+        let old_admin = storage::get_admin(&env)?;
+        storage::set_admin(&env, &new_admin);
+        storage::clear_pending_admin(&env);
+        events::AdminAccepted {
+            old_admin,
+            new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Withdraw the current administrator's pending proposal.
+    pub fn cancel_admin_proposal(env: Env) -> Result<(), Error> {
+        let admin = storage::get_admin(&env)?;
+        admin.require_auth();
+        let proposed_admin = storage::get_pending_admin(&env).ok_or(Error::NoPendingAdmin)?;
+
+        storage::clear_pending_admin(&env);
+        events::AdminCancelled {
+            admin,
+            proposed_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Read the pending proposal, if there is one.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        storage::get_pending_admin(&env)
+    }
+
+    /// Toggle the deposit pause. Repeating the current value requires auth but
+    /// does not write storage or publish a change event.
+    pub fn set_paused(env: Env, paused: bool) -> Result<(), Error> {
+        let admin = storage::get_admin(&env)?;
+        admin.require_auth();
+        if storage::is_paused(&env) != paused {
+            storage::set_paused(&env, paused);
+            events::PauseChanged { admin, paused }.publish(&env);
+        }
+        Ok(())
+    }
+
+    /// Read whether new deposits are disabled.
+    pub fn is_paused(env: Env) -> bool {
+        storage::is_paused(&env)
+    }
+
     /// Lock a booking's deposit in the contract's custody.
     ///
     /// Requires `client`'s authorization: only the payer can move their own
@@ -91,6 +166,7 @@ impl EscrowContract {
     /// than a stored record's settleable lifetime, [`Error::InvalidParties`]
     /// when the professional is the client or this contract, and
     /// [`Error::BookingExists`] for an id already in use.
+    /// [`Error::Paused`] while new deposits are disabled.
     pub fn create_booking(
         env: Env,
         booking_id: BookingId,
@@ -106,6 +182,10 @@ impl EscrowContract {
         // next, so no deposit can be locked in a contract that has no admin.
         if !storage::has_admin(&env) {
             return Err(Error::NotInitialized);
+        }
+
+        if storage::is_paused(&env) {
+            return Err(Error::Paused);
         }
 
         if amount <= 0 {
@@ -150,7 +230,14 @@ impl EscrowContract {
                 token,
                 amount,
                 cancel_deadline,
+                // `create_booking` does not take an appointment time yet; zero
+                // means "not recorded", and `claim_no_show` then keeps the
+                // original `cancel_deadline` rule.
+                appointment_at: 0,
+                reschedule_count: 0,
                 state: BookingState::Locked,
+                dispute_opener: None,
+                disputed_at: None,
             },
         );
 
@@ -322,16 +409,185 @@ impl EscrowContract {
             return Err(Error::InvalidState);
         }
 
-        // Mirror of `cancel_by_client`'s comparison, so the two can never both
-        // be legal on the same second: while the client may still cancel for
-        // free, the professional may not claim.
-        if env.ledger().timestamp() <= booking.cancel_deadline {
+        // An unmoved booking has no recorded appointment (`appointment_at` is
+        // zero), so the claim still opens the second after `cancel_deadline` —
+        // the mirror of `cancel_by_client`. After a reschedule the appointment
+        // is stored, and a no-show may not be claimed until that new time has
+        // passed: moving the slot a week later must not leave the professional
+        // able to claim at the old deadline.
+        let claim_after = if booking.appointment_at > 0 {
+            booking.appointment_at
+        } else {
+            booking.cancel_deadline
+        };
+        if env.ledger().timestamp() <= claim_after {
             return Err(Error::TooEarly);
         }
 
         let amount = settle(&env, &booking_id, &mut booking, Payee::Professional);
 
         events::Forfeited { booking_id, amount }.publish(&env);
+
+        Ok(())
+    }
+
+    /// Freeze a locked deposit while either booking party contests settlement.
+    pub fn open_dispute(env: Env, booking_id: BookingId, opener: Address) -> Result<(), Error> {
+        opener.require_auth();
+        let mut booking = storage::get_booking(&env, &booking_id)?;
+        if opener != booking.client && opener != booking.professional {
+            return Err(Error::InvalidDisputeOpener);
+        }
+        if booking.state != BookingState::Locked {
+            return Err(Error::InvalidState);
+        }
+
+        let opened_at = env.ledger().timestamp();
+        booking.state = BookingState::Disputed;
+        booking.dispute_opener = Some(opener.clone());
+        booking.disputed_at = Some(opened_at);
+        storage::set_booking(&env, &booking_id, &booking);
+        events::DisputeOpened {
+            booking_id,
+            amount: booking.amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Let the original opener lift the freeze without settling the deposit.
+    pub fn withdraw_dispute(env: Env, booking_id: BookingId) -> Result<(), Error> {
+        let mut booking = storage::get_booking(&env, &booking_id)?;
+        let opener = booking.dispute_opener.clone().ok_or(Error::InvalidState)?;
+        opener.require_auth();
+        if booking.state != BookingState::Disputed {
+            return Err(Error::InvalidState);
+        }
+
+        booking.state = BookingState::Locked;
+        storage::set_booking(&env, &booking_id, &booking);
+        events::DisputeWithdrawn {
+            booking_id,
+            amount: booking.amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Distribute the whole disputed deposit according to the admin's decision.
+    pub fn resolve_dispute(
+        env: Env,
+        booking_id: BookingId,
+        to_client: i128,
+        to_professional: i128,
+    ) -> Result<(), Error> {
+        storage::get_admin(&env)?.require_auth();
+        let mut booking = storage::get_booking(&env, &booking_id)?;
+        if booking.state != BookingState::Disputed {
+            return Err(Error::InvalidState);
+        }
+        if to_client < 0
+            || to_professional < 0
+            || to_client.checked_add(to_professional) != Some(booking.amount)
+        {
+            return Err(Error::InvalidResolutionAmounts);
+        }
+
+        let token = TokenClient::new(&env, &booking.token);
+        let escrow = env.current_contract_address();
+        if to_client > 0 {
+            token.transfer(&escrow, &booking.client, &to_client);
+        }
+        if to_professional > 0 {
+            token.transfer(&escrow, &booking.professional, &to_professional);
+        }
+
+        // A full client refund is Refunded; any professional payout is Released.
+        booking.state = if to_professional == 0 {
+            BookingState::Refunded
+        } else {
+            BookingState::Released
+        };
+        storage::set_booking(&env, &booking_id, &booking);
+        events::DisputeResolved {
+            booking_id,
+            to_professional,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Move a locked booking to a new cancellation deadline and appointment.
+    ///
+    /// Requires the authorization of **both** parties recorded on the booking:
+    /// a new time is a joint decision, so neither the client, the professional
+    /// nor the platform's own key can move it alone. Amount, token and parties
+    /// are not arguments and cannot change through this entry.
+    ///
+    /// Accepted only while the booking is [`BookingState::Locked`] and the
+    /// current `cancel_deadline` has not passed (`now <= cancel_deadline`, the
+    /// same boundary second `cancel_by_client` still treats as inside the
+    /// window). The new timestamps pass the same window `create_booking`
+    /// applies to a deadline — strictly in the future, and no further out than
+    /// a stored record's settleable lifetime — and `new_appointment_at` must
+    /// sit strictly after `new_cancel_deadline`.
+    ///
+    /// A booking may move at most [`MAX_RESCHEDULES`] times. The write goes
+    /// through [`storage::set_booking`], which bumps the entry's TTL so the
+    /// new deadline stays inside the live window.
+    ///
+    /// [`Error::BookingNotFound`] for an unknown id, [`Error::InvalidState`]
+    /// for a booking that is no longer `Locked`, [`Error::DeadlinePassed`]
+    /// once the current window has closed, [`Error::RescheduleLimitReached`]
+    /// at the cap, and [`Error::InvalidDeadline`] for timestamps the contract
+    /// would also reject on create.
+    pub fn reschedule(
+        env: Env,
+        booking_id: BookingId,
+        new_cancel_deadline: u64,
+        new_appointment_at: u64,
+    ) -> Result<(), Error> {
+        let mut booking = storage::get_booking(&env, &booking_id)?;
+
+        booking.client.require_auth();
+        booking.professional.require_auth();
+
+        if booking.state != BookingState::Locked {
+            return Err(Error::InvalidState);
+        }
+
+        let now = env.ledger().timestamp();
+        if now > booking.cancel_deadline {
+            return Err(Error::DeadlinePassed);
+        }
+
+        if booking.reschedule_count >= MAX_RESCHEDULES {
+            return Err(Error::RescheduleLimitReached);
+        }
+
+        if !timestamp_is_inside_live_window(now, new_cancel_deadline)
+            || !timestamp_is_inside_live_window(now, new_appointment_at)
+            || new_appointment_at <= new_cancel_deadline
+        {
+            return Err(Error::InvalidDeadline);
+        }
+
+        let old_cancel_deadline = booking.cancel_deadline;
+        let old_appointment_at = booking.appointment_at;
+
+        booking.cancel_deadline = new_cancel_deadline;
+        booking.appointment_at = new_appointment_at;
+        booking.reschedule_count += 1;
+        storage::set_booking(&env, &booking_id, &booking);
+
+        events::Rescheduled {
+            booking_id,
+            old_cancel_deadline,
+            new_cancel_deadline,
+            old_appointment_at,
+            new_appointment_at,
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -351,6 +607,12 @@ impl EscrowContract {
     pub fn extend_instance_ttl(env: Env) {
         storage::extend_instance(&env);
     }
+}
+
+/// Whether `timestamp` is strictly in the future and inside the TTL-derived
+/// bound `create_booking` already applies to `cancel_deadline`.
+fn timestamp_is_inside_live_window(now: u64, timestamp: u64) -> bool {
+    timestamp > now && timestamp <= now.saturating_add(MAX_DEADLINE_AHEAD_SECONDS)
 }
 
 /// Which side of a booking a settlement pays out to.
@@ -399,3 +661,6 @@ fn settle(env: &Env, booking_id: &BookingId, booking: &mut Booking, payee: Payee
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod proptests;

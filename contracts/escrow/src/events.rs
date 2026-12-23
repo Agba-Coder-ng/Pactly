@@ -1,10 +1,8 @@
 //! The single place the escrow contract's event shapes are defined.
 //!
-//! Events are the only way the rest of the system learns that money moved, so
-//! their names and payloads are a public contract: Epic 2's event worker reads
-//! them, and every story adds its event here rather than publishing ad hoc
-//! topics at a call site. Story 1.5's `refunded`, `cancelled` and `forfeited`
-//! join `locked` and `released` below.
+//! Money and administrator changes publish named events here rather than
+//! ad hoc topics at call sites. The money event names and payloads are a
+//! public contract: Epic 2's event worker reads them.
 //!
 //! The name is the reason; the state is the destination. `released` and
 //! `forfeited` both end with the professional holding the deposit and the
@@ -14,7 +12,7 @@
 //! `released` alone and a provider's cancellation count on `cancelled` alone,
 //! so a consumer that collapsed them would count a no-show as a held session.
 //!
-//! Wire shape, fixed for all of them: topics are `(name, booking_id)` and the
+//! Money event wire shape, fixed for all of them: topics are `(name, booking_id)` and the
 //! data is the amount alone. The booking id sits in the topics so a consumer
 //! can index or subscribe by booking; professional, client and token stay off
 //! the payload because the backend already holds them in its own hold record.
@@ -24,9 +22,41 @@
 //! on the wire are the same — `test.rs` asserts the exact topic tuple and data
 //! against the shape this module promises.
 
-use soroban_sdk::contractevent;
+use soroban_sdk::{contractevent, Address};
 
 use crate::types::BookingId;
+
+#[contractevent(topics = ["admin_proposed"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposed {
+    #[topic]
+    pub admin: Address,
+    pub new_admin: Address,
+}
+
+#[contractevent(topics = ["admin_accepted"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminAccepted {
+    #[topic]
+    pub old_admin: Address,
+    pub new_admin: Address,
+}
+
+#[contractevent(topics = ["admin_cancelled"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminCancelled {
+    #[topic]
+    pub admin: Address,
+    pub proposed_admin: Address,
+}
+
+#[contractevent(topics = ["pause_changed"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseChanged {
+    #[topic]
+    pub admin: Address,
+    pub paused: bool,
+}
 
 /// A deposit is now held by the contract.
 ///
@@ -129,4 +159,57 @@ pub struct Forfeited {
     pub booking_id: BookingId,
     /// Amount forfeited to the professional, in the token's smallest unit.
     pub amount: i128,
+}
+
+/// A locked booking has moved to a new cancellation deadline and appointment.
+///
+/// Emitted by `reschedule` after the stored timestamps change. No money moves,
+/// so the payload carries the old and new times rather than an amount: a
+/// consumer that only watched `cancel_deadline` on the previous `locked` event
+/// would otherwise keep enforcing the slot the booking just left.
+///
+/// Topics: `("rescheduled", booking_id)`. Data: map of the four timestamps.
+#[contractevent(topics = ["rescheduled"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Rescheduled {
+    /// The booking that moved.
+    #[topic]
+    pub booking_id: BookingId,
+    /// `cancel_deadline` before this call, in UTC epoch seconds.
+    pub old_cancel_deadline: u64,
+    /// `cancel_deadline` after this call, in UTC epoch seconds.
+    pub new_cancel_deadline: u64,
+    /// `appointment_at` before this call, in UTC epoch seconds. Zero when the
+    /// booking had never been moved.
+    pub old_appointment_at: u64,
+    /// `appointment_at` after this call, in UTC epoch seconds.
+    pub new_appointment_at: u64,
+}
+
+/// A booking's deposit was frozen at the request of one of its parties.
+#[contractevent(topics = ["dispute_opened"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeOpened {
+    #[topic]
+    pub booking_id: BookingId,
+    pub amount: i128,
+}
+
+/// The opener lifted the freeze; the deposit remains locked.
+#[contractevent(topics = ["dispute_withdrawn"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeWithdrawn {
+    #[topic]
+    pub booking_id: BookingId,
+    pub amount: i128,
+}
+
+/// The admin distributed the disputed deposit to the booking parties.
+#[contractevent(topics = ["dispute_resolved"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeResolved {
+    #[topic]
+    pub booking_id: BookingId,
+    /// Amount paid to the professional; zero denotes a full client refund.
+    pub to_professional: i128,
 }

@@ -75,6 +75,9 @@ export interface ProviderProfile {
   isSuspended?: boolean;
   /** Issue #140: admin's reason for the suspension, if suspended. */
   suspensionReason?: string | null;
+  /** Issue #128: a short notice and the epoch second it stops showing. */
+  noticeText?: string;
+  noticeEndDate?: number | null;
   /** UTC epoch seconds, ascending. */
   slots: number[];
   /** Issue #65: present on the owner's own profile only. */
@@ -610,6 +613,12 @@ export interface LocalDepositView {
   sandbox: boolean;
   stale?: boolean;
   reason?: string;
+  amountIn?: string;
+  amountOut?: string;
+  amountFee?: string;
+  amountInAsset?: string;
+  amountOutAsset?: string;
+  amountFeeAsset?: string;
 }
 
 export type OpenLocalDepositResponse = { needsTrustline: true; unsignedXdr: string } | (LocalDepositView & { needsTrustline?: false });
@@ -904,20 +913,3 @@ export interface VerifiedSessionsResponse {
   bookings: VerifiedSessionBooking[];
 }
 
-/** `PUT /me/provider/profile` -- only the copy an approved shop owns. */
-export interface ProviderProfileEditInput {
-  title: string;
-  bio: string;
-  languages: string[];
-  sessionLengthMinutes: number;
-  location: string;
-}
-
-/** A verified review on a public profile (issue #3). */
-export interface ProviderReview {
-  id: string;
-  bookingId: string;
-  rating: number;
-  comment: string | null;
-  createdAt: number;
-}
