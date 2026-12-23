@@ -16,6 +16,7 @@ const EVENT_LABEL: Record<EscrowEvent["type"], string> = {
   release: "Deposit released",
   dispute: "Dispute opened",
   resolve: "Dispute resolved",
+  "deposit-received": "Deposit received",
 };
 
 
@@ -61,7 +62,7 @@ export function EventsPage() {
             <p>Your session ended. Sign in again to continue.</p>
           </div>
         )}
-        <SignInPanel onSignedIn={handleSignedIn} onRateLimited={(waitMs) => setError(`Too many failed sign-in attempts. Please wait ${Math.ceil(waitMs / 1000)} second${Math.ceil(waitMs / 1000) !== 1 ? "s" : ""} before trying again.`)} />
+        <SignInPanel onSignedIn={handleSignedIn} />
       </div>
     );
   }

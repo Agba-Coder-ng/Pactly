@@ -17,6 +17,20 @@
 import { sql } from "drizzle-orm";
 import { sqliteTable, text, integer, index, primaryKey, unique } from "drizzle-orm/sqlite-core";
 
+export const idempotencyResponses = sqliteTable("idempotency_responses", {
+  walletAddress: text("wallet_address").notNull(),
+  key: text("key").notNull(),
+  method: text("method").notNull(),
+  path: text("path").notNull(),
+  bodyHash: text("body_hash").notNull(),
+  status: integer("status"),
+  responseBody: text("response_body"),
+  expiresAt: integer("expires_at").notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.walletAddress, table.key] }),
+  index("idx_idempotency_responses_expires_at").on(table.expiresAt),
+]);
+
 /** Initial set: therapy and wellbeing, education and lessons, consulting,
  * fitness and beauty (PRD Data Model Additions). Story 5.8: admin can hide
  * a category from discovery and new applications while keeping existing
@@ -128,12 +142,6 @@ export const providerProfiles = sqliteTable("provider_profiles", {
    * shop as not taking bookings and `holdSlot` refuses a new hold; existing
    * bookings, locks, releases and disputes are untouched. */
   bookingsPaused: integer("bookings_paused", { mode: "boolean" }).notNull().default(false),
-  /** An admin suspension (not the shop's own pause). Non-null while the
-   * shop is suspended: it is hidden from discovery and search and cannot
-   * take new bookings. Clearing both puts the shop back into discovery
-   * with no re-approval. Existing bookings are never touched. */
-  suspendedAt: integer("suspended_at"),
-  suspensionReason: text("suspension_reason"),
   /** Issue #128: notice text shown on public profile and booking page
    * until `noticeEndDate`. Non-null means the notice is active. */
   noticeText: text("notice_text").notNull().default(''),
@@ -151,13 +159,6 @@ export const providerProfiles = sqliteTable("provider_profiles", {
    * A client cancelling, a refund, or a dispute with any other reason never
    * touches it. */
   providerCancellationCount: integer("provider_cancellation_count").notNull().default(0),
-  /**
-   * Admin suspension of a shop: `suspendedAt` hides it from discovery and
-   * booking until cleared; `suspensionReason` is the latest reason an admin
-   * gave. Once cleared, the shop returns without a second approval.
-   */
-  suspendedAt: integer("suspended_at"),
-  suspensionReason: text("suspension_reason"),
   createdAt: integer("created_at").notNull(),
 }, (table) => [
   // Issue #261: discover reads approved, unsuspended shops only -- a
@@ -235,7 +236,12 @@ export type BalanceState = (typeof BALANCE_STATES)[number];
  * cause is a shop closing that whole date; a released hold is expired
  * (`holdExpiresAt` set to the release moment) so the slot is free again,
  * and the client-facing views read this reason to say so plainly. */
-export const HOLD_RELEASE_REASONS = ["shop-closed-date"] as const;
+export const HOLD_RELEASE_REASONS = [
+  "shop-closed-date",
+  "transfer-failed",
+  "transfer-expired",
+  "transfer-refunded",
+] as const;
 export type HoldReleaseReason = (typeof HOLD_RELEASE_REASONS)[number];
 
 /**
@@ -508,8 +514,17 @@ export const bookings = sqliteTable("bookings", {
   /** The amount the sandbox simulate endpoint should replay (the TRY the
    * client is meant to send), captured from the open/poll response. */
   anchorDepositAmountIn: text("anchor_deposit_amount_in"),
+  /** SEP-6 `amount_out`: USDC the anchor credited, as a decimal string. */
+  anchorDepositAmountOut: text("anchor_deposit_amount_out"),
+  /** SEP-6 `amount_fee`, as a decimal string. */
+  anchorDepositAmountFee: text("anchor_deposit_amount_fee"),
+  anchorDepositAmountInAsset: text("anchor_deposit_amount_in_asset"),
+  anchorDepositAmountOutAsset: text("anchor_deposit_amount_out_asset"),
+  anchorDepositAmountFeeAsset: text("anchor_deposit_amount_fee_asset"),
   /** UTC epoch seconds -- last successful poll (or open). */
   anchorDepositUpdatedAt: integer("anchor_deposit_updated_at"),
+  /** 1 when the stored anchor token expired and the client must sign in again. */
+  anchorDepositNeedsReauth: integer("anchor_deposit_needs_reauth").notNull().default(0),
   /** Hash of the unsigned change-trust XDR built when the wallet had no
    * USDC trustline -- submit matches against this the same way 3.7's
    * balance payment does. */
@@ -626,6 +641,19 @@ export const cashOuts = sqliteTable("cash_outs", {
   updatedAt: integer("updated_at").notNull(),
   /** UTC epoch seconds -- set once the payment is confirmed on chain. */
   sentAt: integer("sent_at"),
+  /** 1 when the stored anchor token expired and the provider must sign in again. */
+  needsReauth: integer("needs_reauth").notNull().default(0),
+});
+
+/** One row per observed anchor status change, written once, with the
+ * status it replaced so a live view can replay the sequence. */
+export const anchorStatusTransitions = sqliteTable("anchor_status_transitions", {
+  id: text("id").primaryKey(),
+  kind: text("kind", { enum: ["deposit", "cash-out"] }).notNull(),
+  subjectId: text("subject_id").notNull(),
+  previousStatus: text("previous_status"),
+  status: text("status").notNull(),
+  createdAt: integer("created_at").notNull(),
 });
 
 /**
@@ -645,6 +673,23 @@ export const usedChallengeNonces = sqliteTable("used_challenge_nonces", {
 }, (table) => [
   index("idx_used_challenge_nonces_expires_at").on(table.expiresAt),
 ]);
+
+export const pactlySessions = sqliteTable("pactly_sessions", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  createdAt: integer("created_at").notNull(),
+  lastSeenAt: integer("last_seen_at").notNull(),
+  device: text("device").notNull(),
+  renewalHash: text("renewal_hash").notNull().unique(),
+  revokedAt: integer("revoked_at"),
+}, (table) => [
+  index("idx_pactly_sessions_wallet").on(table.walletAddress),
+]);
+
+export const rotatedRenewals = sqliteTable("rotated_renewals", {
+  renewalHash: text("renewal_hash").primaryKey(),
+  sessionId: text("session_id").notNull().references(() => pactlySessions.id),
+});
 
 /**
  * The anchor's JWT cache (Story 2.1): one row per wallet, keyed by wallet
@@ -671,6 +716,19 @@ export const anchorJwts = sqliteTable("anchor_jwts", {
 export const eventWorkerState = sqliteTable("event_worker_state", {
   id: integer("id").primaryKey(),
   cursor: text("cursor"),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+/** Resume state for the escrow re-index command. `id` is always `1`. */
+export const reindexProgress = sqliteTable("reindex_progress", {
+  id: integer("id").primaryKey(),
+  startLedger: integer("start_ledger").notNull(),
+  phase: text("phase").notNull(),
+  cursor: text("cursor"),
+  lastBookingId: text("last_booking_id"),
+  contractId: text("contract_id").notNull(),
+  latestLedger: integer("latest_ledger").notNull(),
+  oldestLedger: integer("oldest_ledger").notNull(),
   updatedAt: integer("updated_at").notNull(),
 });
 
@@ -841,6 +899,7 @@ export const passkeyCredentials = sqliteTable("passkey_credentials", {
   failedAttempts: integer("failed_attempts").notNull().default(0),
   /** Epoch ms when the failure counter was last reset. Used to compute wait time. */
   failuresResetAt: integer("failures_reset_at"),
+  walletContract: text("wallet_contract"),
 });
 
 /**
@@ -866,7 +925,7 @@ export const providerBreaks = sqliteTable(
   (table) => [unique().on(table.providerProfileId, table.weekday, table.startMinute)],
 );
 
-export const WEBAUTHN_CHALLENGE_KINDS = ["register", "login", "assert"] as const;
+export const WEBAUTHN_CHALLENGE_KINDS = ["register", "login", "assert", "wallet_login"] as const;
 export type WebauthnChallengeKind = (typeof WEBAUTHN_CHALLENGE_KINDS)[number];
 
 /** A pending passkey ceremony's challenge: issued by the `/options` step,
@@ -882,6 +941,8 @@ export const webauthnChallenges = sqliteTable("webauthn_challenges", {
   userId: text("user_id"),
   displayName: text("display_name"),
   expiresAt: integer("expires_at").notNull(),
+  walletContract: text("wallet_contract"),
+  credentialId: text("credential_id"),
 }, (table) => [
   index("idx_webauthn_challenges_expires_at").on(table.expiresAt),
 ]);
@@ -903,6 +964,35 @@ export const adminDecisionAudit = sqliteTable("admin_decision_audit", {
   decidedAt: integer("decided_at").notNull(),
 }, (table) => [
   index("idx_admin_decision_audit_decided_at").on(sql`decided_at DESC`, sql`id DESC`),
+]);
+
+export const AUDIT_ROLES = ["client", "provider", "admin", "server", "system"] as const;
+export type AuditRole = (typeof AUDIT_ROLES)[number];
+
+export const AUDIT_TARGET_TYPES = ["booking", "cash-out", "application", "provider", "category"] as const;
+export type AuditTargetType = (typeof AUDIT_TARGET_TYPES)[number];
+
+/** Every step that moves money, and every admin action, as one hash chain
+ * (`db/auditLog.ts`). Triggers in `migrations.ts` make it append-only. */
+export const auditLog = sqliteTable("audit_log", {
+  /** 1, 2, 3, ... without gaps. */
+  seq: integer("seq").primaryKey(),
+  actorWallet: text("actor_wallet"),
+  role: text("role", { enum: AUDIT_ROLES }).notNull(),
+  action: text("action").notNull(),
+  targetType: text("target_type", { enum: AUDIT_TARGET_TYPES }),
+  targetId: text("target_id"),
+  txHash: text("tx_hash"),
+  requestId: text("request_id"),
+  /** UTC epoch milliseconds. */
+  createdAt: integer("created_at").notNull(),
+  /** JSON, see `AuditDetail`. */
+  detail: text("detail").notNull(),
+  prevHash: text("prev_hash").notNull(),
+  hash: text("hash").notNull().unique(),
+}, (table) => [
+  index("idx_audit_log_target").on(table.targetType, table.targetId, table.seq),
+  index("idx_audit_log_tx_hash").on(table.txHash).where(sql`tx_hash IS NOT NULL`),
 ]);
 
 export const escrowDisputeOpenings = sqliteTable("escrow_dispute_openings", {
@@ -1050,7 +1140,7 @@ export const escrowEvents = sqliteTable("escrow_events", {
    * provider's wallet on this booking. */
   walletAddress: text("wallet_address").notNull(),
   /** `lock` | `release` | `dispute` | `resolve`. */
-  type: text("type", { enum: ["lock", "release", "dispute", "resolve"] }).notNull(),
+  type: text("type", { enum: ["lock", "release", "dispute", "resolve", "deposit-received"] }).notNull(),
   /** UTC epoch seconds -- the event's own wall-clock when it was recorded. */
   createdAt: integer("created_at").notNull(),
 }, (table) => [
@@ -1081,3 +1171,45 @@ export const jobs = sqliteTable("jobs", {
   consecutiveFailures: integer("consecutive_failures").notNull().default(0),
   runCount: integer("run_count").notNull().default(0),
 });
+
+/**
+ * Singleton row for the Trustless Work circuit breaker. Serverless
+ * invocations share this row through the restored SQLite database so a
+ * new process per request still sees the same open/half-open/closed state.
+ */
+export const trustlessWorkCircuit = sqliteTable("trustless_work_circuit", {
+  id: text("id").primaryKey(),
+  state: text("state").notNull(),
+  consecutiveFailures: integer("consecutive_failures").notNull(),
+  openedAtMs: integer("opened_at_ms"),
+  probeInFlight: integer("probe_in_flight").notNull(),
+  lastReconcileAtMs: integer("last_reconcile_at_ms"),
+});
+
+export const custodialSignatureAudit = sqliteTable("custodial_signature_audit", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  classification: text("classification").notNull(),
+  transactionHash: text("transaction_hash").notNull(),
+  signedAt: integer("signed_at").notNull(),
+});
+
+export const walletLoginFailures = sqliteTable("wallet_login_failures", {
+  bucket: text("bucket").primaryKey(),
+  count: integer("count").notNull(),
+  blockedUntil: integer("blocked_until").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+});
+
+export const sponsorSubmissions = sqliteTable("sponsor_submissions", {
+  id: text("id").primaryKey(),
+  day: text("day").notNull(),
+  classification: text("classification").notNull(),
+  caller: text("caller").notNull(),
+  hash: text("hash").notNull(),
+  reservedFee: integer("reserved_fee").notNull(),
+  chargedFee: integer("charged_fee"),
+  state: text("state").notNull().default("pending"),
+}, (table) => [
+  index("idx_sponsor_submissions_day").on(table.day),
+]);
