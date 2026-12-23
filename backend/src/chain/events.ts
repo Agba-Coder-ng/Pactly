@@ -10,9 +10,14 @@ import { rpc, scValToNative } from "@stellar/stellar-sdk";
 
 import { config } from "../config.js";
 import { ChainConfigError } from "./errors.js";
+import { createRpcServer } from "./rpcServer.js";
 
 /** The five, and only five, names the contract ever emits. */
-export const EVENT_NAMES = ["locked", "released", "refunded", "cancelled", "forfeited"] as const;
+/** All contract event names, including dispute transitions. */
+export const EVENT_NAMES = [
+  "locked", "released", "refunded", "cancelled", "forfeited",
+  "dispute_opened", "dispute_withdrawn", "dispute_resolved",
+] as const;
 export type EventName = (typeof EVENT_NAMES)[number];
 
 /** Resulting on-chain booking state carried by a schema-v1 payload. */
@@ -274,6 +279,6 @@ export function realFetchEvents(): FetchEvents {
         "before starting the event worker (see `npm run setup:testnet`).",
     );
   }
-  const server = new rpc.Server(config.sorobanRpcUrl);
+  const server = createRpcServer(config.sorobanRpcUrl);
   return defaultFetchEvents(server, config.escrowContractId);
 }
