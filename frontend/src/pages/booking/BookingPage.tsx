@@ -861,7 +861,7 @@ export function BookingPage() {
     setPhase("awaiting-fund-signature");
     let signedFundXdr: string;
     try {
-      signedFundXdr = await signXdr(fundResult.unsignedXdr, session.walletAddress);
+      signedFundXdr = await signXdr(fundResult.unsignedXdr, session.walletAddress, assertionToken);
     } catch {
       setPendingSignature(undefined);
       setPhase("deployed");
