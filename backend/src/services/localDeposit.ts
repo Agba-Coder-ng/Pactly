@@ -258,6 +258,12 @@ export interface LocalDepositView {
   stale?: boolean;
   reason?: string;
   needsReauth?: boolean;
+  amountIn?: string;
+  amountOut?: string;
+  amountFee?: string;
+  amountInAsset?: string;
+  amountOutAsset?: string;
+  amountFeeAsset?: string;
 }
 
 function toView(booking: BookingRow, extras: { stale?: boolean; reason?: string } = {}): LocalDepositView {
@@ -274,6 +280,12 @@ function toView(booking: BookingRow, extras: { stale?: boolean; reason?: string 
     stale: extras.stale,
     reason: extras.reason ?? (status === "failed" ? "The transfer did not go through. You can try again or pay with your wallet." : undefined),
     needsReauth: booking.anchorDepositNeedsReauth === 1 ? true : undefined,
+    amountIn: booking.anchorDepositAmountIn ?? undefined,
+    amountOut: booking.anchorDepositAmountOut ?? undefined,
+    amountFee: booking.anchorDepositAmountFee ?? undefined,
+    amountInAsset: booking.anchorDepositAmountInAsset ?? undefined,
+    amountOutAsset: booking.anchorDepositAmountOutAsset ?? undefined,
+    amountFeeAsset: booking.anchorDepositAmountFeeAsset ?? undefined,
   };
 }
 
@@ -284,12 +296,10 @@ export async function readLocalDeposit(
   walletAddress: string,
   deps: LocalDepositDeps = {},
 ): Promise<LocalDepositView> {
-  const nowSeconds = Math.floor((deps.now?.() ?? Date.now()) / 1000);
   const booking = await getBookingForClient(db, bookingId, walletAddress);
   if (!booking.anchorDepositId) {
     throw new BookingEscrowStateError("No local-currency transfer is in progress for this booking.");
   }
-  void nowSeconds;
   return toView(booking);
 }
 
@@ -372,6 +382,11 @@ async function persistOpened(
     bankDetailsJson: snapshotBankDetails(opened.bankDetails),
     expiresAt: parseExpiresAt(opened.expiresAt, nowMs) ?? null,
     amountIn: opened.amountIn ?? null,
+    amountOut: null,
+    amountFee: null,
+    amountInAsset: null,
+    amountOutAsset: null,
+    amountFeeAsset: null,
     updatedAt: Math.floor(nowMs / 1000),
   });
   if (!stored) {
@@ -537,6 +552,11 @@ export async function pollLocalDeposit(
       bankDetailsJson: booking.anchorDepositBankDetails ?? snapshotBankDetails(tx.bankDetails),
       expiresAt: parseExpiresAt(tx.expiresAt, nowMs) ?? booking.anchorDepositExpiresAt,
       amountIn: tx.amountIn ?? booking.anchorDepositAmountIn,
+      amountOut: tx.amountOut ?? booking.anchorDepositAmountOut,
+      amountFee: tx.amountFee ?? booking.anchorDepositAmountFee,
+      amountInAsset: tx.amountInAsset ?? booking.anchorDepositAmountInAsset,
+      amountOutAsset: tx.amountOutAsset ?? booking.anchorDepositAmountOutAsset,
+      amountFeeAsset: tx.amountFeeAsset ?? booking.anchorDepositAmountFeeAsset,
       updatedAt: nowSeconds,
     });
     if (ui === "waiting" || ui === "paying" || ui === "needs_trustline") {

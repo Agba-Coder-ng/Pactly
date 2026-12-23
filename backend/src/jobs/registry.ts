@@ -12,6 +12,7 @@ import type { AnchorFetchLike } from "../anchor/http.js";
 import type { Db } from "../db/client.js";
 import { runReconcilerOnce } from "../escrow/trustless-work/reconciler.js";
 import { pollAnchorTransfersOnce } from "../services/anchorPoller.js";
+import { purgeExpiredIdempotencyResponses } from "../http/idempotency.js";
 import { expireHolds } from "../services/booking.js";
 
 /** Thrown by {@link JobContext.assertLease} once the job's lease is gone:
@@ -124,6 +125,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
   const holdExpiry = definition("hold-expiry", deps.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS, 30_000, (context) => {
     context.assertLease();
     expireHolds(db, Math.floor(Date.now() / 1000), log);
+    purgeExpiredIdempotencyResponses(db);
   });
 
   const anchorPoll = definition("anchor-poll", deps.anchorPollIntervalMs ?? ANCHOR_POLL_INTERVAL_MS, 60_000, async (context) => {

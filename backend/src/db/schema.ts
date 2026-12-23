@@ -17,6 +17,20 @@
 import { sql } from "drizzle-orm";
 import { sqliteTable, text, integer, index, primaryKey, unique } from "drizzle-orm/sqlite-core";
 
+export const idempotencyResponses = sqliteTable("idempotency_responses", {
+  walletAddress: text("wallet_address").notNull(),
+  key: text("key").notNull(),
+  method: text("method").notNull(),
+  path: text("path").notNull(),
+  bodyHash: text("body_hash").notNull(),
+  status: integer("status"),
+  responseBody: text("response_body"),
+  expiresAt: integer("expires_at").notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.walletAddress, table.key] }),
+  index("idx_idempotency_responses_expires_at").on(table.expiresAt),
+]);
+
 /** Initial set: therapy and wellbeing, education and lessons, consulting,
  * fitness and beauty (PRD Data Model Additions). Story 5.8: admin can hide
  * a category from discovery and new applications while keeping existing
@@ -500,6 +514,13 @@ export const bookings = sqliteTable("bookings", {
   /** The amount the sandbox simulate endpoint should replay (the TRY the
    * client is meant to send), captured from the open/poll response. */
   anchorDepositAmountIn: text("anchor_deposit_amount_in"),
+  /** SEP-6 `amount_out`: USDC the anchor credited, as a decimal string. */
+  anchorDepositAmountOut: text("anchor_deposit_amount_out"),
+  /** SEP-6 `amount_fee`, as a decimal string. */
+  anchorDepositAmountFee: text("anchor_deposit_amount_fee"),
+  anchorDepositAmountInAsset: text("anchor_deposit_amount_in_asset"),
+  anchorDepositAmountOutAsset: text("anchor_deposit_amount_out_asset"),
+  anchorDepositAmountFeeAsset: text("anchor_deposit_amount_fee_asset"),
   /** UTC epoch seconds -- last successful poll (or open). */
   anchorDepositUpdatedAt: integer("anchor_deposit_updated_at"),
   /** 1 when the stored anchor token expired and the client must sign in again. */
@@ -915,6 +936,35 @@ export const adminDecisionAudit = sqliteTable("admin_decision_audit", {
   index("idx_admin_decision_audit_decided_at").on(sql`decided_at DESC`, sql`id DESC`),
 ]);
 
+export const AUDIT_ROLES = ["client", "provider", "admin", "server", "system"] as const;
+export type AuditRole = (typeof AUDIT_ROLES)[number];
+
+export const AUDIT_TARGET_TYPES = ["booking", "cash-out", "application", "provider", "category"] as const;
+export type AuditTargetType = (typeof AUDIT_TARGET_TYPES)[number];
+
+/** Every step that moves money, and every admin action, as one hash chain
+ * (`db/auditLog.ts`). Triggers in `migrations.ts` make it append-only. */
+export const auditLog = sqliteTable("audit_log", {
+  /** 1, 2, 3, ... without gaps. */
+  seq: integer("seq").primaryKey(),
+  actorWallet: text("actor_wallet"),
+  role: text("role", { enum: AUDIT_ROLES }).notNull(),
+  action: text("action").notNull(),
+  targetType: text("target_type", { enum: AUDIT_TARGET_TYPES }),
+  targetId: text("target_id"),
+  txHash: text("tx_hash"),
+  requestId: text("request_id"),
+  /** UTC epoch milliseconds. */
+  createdAt: integer("created_at").notNull(),
+  /** JSON, see `AuditDetail`. */
+  detail: text("detail").notNull(),
+  prevHash: text("prev_hash").notNull(),
+  hash: text("hash").notNull().unique(),
+}, (table) => [
+  index("idx_audit_log_target").on(table.targetType, table.targetId, table.seq),
+  index("idx_audit_log_tx_hash").on(table.txHash).where(sql`tx_hash IS NOT NULL`),
+]);
+
 export const escrowDisputeOpenings = sqliteTable("escrow_dispute_openings", {
   bookingId: text("booking_id").primaryKey(),
   contractId: text("contract_id").notNull(),
@@ -1092,9 +1142,30 @@ export const jobs = sqliteTable("jobs", {
   runCount: integer("run_count").notNull().default(0),
 });
 
+export const custodialSignatureAudit = sqliteTable("custodial_signature_audit", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  classification: text("classification").notNull(),
+  transactionHash: text("transaction_hash").notNull(),
+  signedAt: integer("signed_at").notNull(),
+});
+
 export const walletLoginFailures = sqliteTable("wallet_login_failures", {
   bucket: text("bucket").primaryKey(),
   count: integer("count").notNull(),
   blockedUntil: integer("blocked_until").notNull(),
   expiresAt: integer("expires_at").notNull(),
 });
+
+export const sponsorSubmissions = sqliteTable("sponsor_submissions", {
+  id: text("id").primaryKey(),
+  day: text("day").notNull(),
+  classification: text("classification").notNull(),
+  caller: text("caller").notNull(),
+  hash: text("hash").notNull(),
+  reservedFee: integer("reserved_fee").notNull(),
+  chargedFee: integer("charged_fee"),
+  state: text("state").notNull().default("pending"),
+}, (table) => [
+  index("idx_sponsor_submissions_day").on(table.day),
+]);

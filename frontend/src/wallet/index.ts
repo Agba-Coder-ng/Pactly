@@ -13,7 +13,7 @@ import { IndexedDBStorage } from "passkey-kit/storage";
 import { startAuthentication, type PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/browser";
 import { Transaction } from "@stellar/stellar-sdk";
 
-import { ApiError, apiPost } from "../api/client";
+import { ApiError, apiGet, apiPost } from "../api/client";
 
 const SESSION_STORAGE_KEY = "pactly.session";
 const NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
@@ -183,6 +183,10 @@ async function connectExisting(): Promise<Session> {
 }
 
 async function createAndDeploy(): Promise<Session> {
+  const policy = await apiGet<{ walletWasmHash: string }>("/auth/passkey-kit/config");
+  if (policy.walletWasmHash !== WALLET_WASM_HASH) {
+    throw new Error("This app and its wallet fee sponsor use different wallet builds.");
+  }
   const kit = getKit();
   const created = await kit.createWallet("Pactly", "pactly-user");
   const submitted = await apiPost<KitSubmitResponse>("/auth/passkey-kit/submit", { xdr: created.signedTx });
@@ -265,7 +269,7 @@ async function signInvokeAuth(unsignedXdr: string): Promise<string> {
  * lock and SEP-10 go through `POST /me/sign`. A leftover `C…` session still
  * signs Soroban auth in the browser.
  */
-export async function signXdr(unsignedXdr: string, walletAddress: string): Promise<string> {
+export async function signXdr(unsignedXdr: string, walletAddress: string, assertionToken?: string): Promise<string> {
   let session = getSession();
   if (!session) {
     throw new ApiError({ code: "UNAUTHORIZED", message: "Your session ended. Sign in again to continue." }, 401);
@@ -284,12 +288,20 @@ export async function signXdr(unsignedXdr: string, walletAddress: string): Promi
     session = await connectExisting();
     saveSession(session);
   }
-  const { signedXdr } = await apiPost<{ signedXdr: string }>(
+  const activeSession = session;
+  const sign = (confirmation?: string) => apiPost<{ signedXdr: string }>(
     "/me/sign",
-    { unsignedXdr, passkeyContractId: session.passkeyContractId },
-    session.token,
+    { unsignedXdr, passkeyContractId: activeSession.passkeyContractId },
+    activeSession.token,
+    { assertionToken: confirmation },
   );
-  return signedXdr;
+  try {
+    return (await sign(assertionToken)).signedXdr;
+  } catch (error) {
+    if (!(error instanceof ApiError) || !["ASSERTION_REQUIRED", "ASSERTION_STALE"].includes(error.code)) throw error;
+    const fresh = await assertMoneyAction(activeSession);
+    return (await sign(fresh)).signedXdr;
+  }
 }
 
 interface MoneyAssertionOptionsResponse {
