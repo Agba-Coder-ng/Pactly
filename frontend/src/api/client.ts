@@ -40,7 +40,7 @@ function assertionHeaders(assertionToken?: string): HeadersInit | undefined {
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetchWithRenewal(path, {
     ...init,
-    headers: { "content-type": "application/json", ...Object.fromEntries(new Headers(init.headers)) },
+    headers: { "content-type": "application/json", ...(init.headers as Record<string, string> | undefined) },
   });
 
   if (!response.ok) {
@@ -57,11 +57,14 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 async function fetchWithRenewal(path: string, init: RequestInit): Promise<Response> {
-  const headers = new Headers(init.headers);
-  const original = headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+  // A plain record, not `Headers`: header names keep the case they were
+  // given in (`Idempotency-Key`), as callers and tests read them.
+  const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
+  const authKey = Object.keys(headers).find((name) => name.toLowerCase() === "authorization") ?? "authorization";
+  const original = headers[authKey]?.replace(/^Bearer\s+/i, "");
   let token = await tokenForRequest(original);
   const send = async (): Promise<Response> => {
-    if (token) headers.set("authorization", `Bearer ${token}`);
+    if (token) headers[authKey] = `Bearer ${token}`;
     try {
       return await fetch(`/api${path}`, { ...init, headers });
     } catch {
