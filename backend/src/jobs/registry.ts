@@ -12,6 +12,7 @@ import type { AnchorFetchLike } from "../anchor/http.js";
 import type { Db } from "../db/client.js";
 import { runReconcilerOnce } from "../escrow/trustless-work/reconciler.js";
 import { pollAnchorTransfersOnce } from "../services/anchorPoller.js";
+import { purgeRotatedRenewals, revokeIdlePactlySessions } from "../auth/sessions.js";
 import { purgeExpiredIdempotencyResponses } from "../http/idempotency.js";
 import { expireHolds } from "../services/booking.js";
 
@@ -125,6 +126,8 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
   const holdExpiry = definition("hold-expiry", deps.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS, 30_000, (context) => {
     context.assertLease();
     expireHolds(db, Math.floor(Date.now() / 1000), log);
+    revokeIdlePactlySessions(db);
+    purgeRotatedRenewals(db);
     purgeExpiredIdempotencyResponses(db);
   });
 

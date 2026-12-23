@@ -3,6 +3,7 @@
  * leaves an entry, in the same transaction as the change, and tampering shows.
  */
 import { DISPUTE_RESOLVER_ADMIN_WALLET } from "./testConfigEnvAdmin.js";
+import { sessionJwt } from "./helpers.js";
 import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
@@ -303,7 +304,7 @@ test("a passkey confirmation and a server-side signature are recorded, under the
     resetUsdcAssetCacheForTests();
     const tomlFetch = async () => new Response(`[[CURRENCIES]]\ncode="USDC"\nissuer="${usdcIssuer}"\n`);
     const app = createApp(result.db, { escrowAdapter: adapter, localDepositDeps: { tomlFetch } });
-    const auth = headers(await issuePactlyJwt(wallet));
+    const auth = headers(await sessionJwt(wallet));
 
     const options = (await (await app.request("/auth/assertion/options", { method: "POST", headers: auth, body: "{}" })).json()) as {
       assertionId: string;
@@ -339,7 +340,7 @@ test("every admin action is recorded", async () => {
   const result = openTestDatabase();
   try {
     const app = createApp(result.db, { escrowAdapter: adapter, usdcTrustlineDeps: USDC_READY_WALLET_DEPS });
-    const admin = headers(await issuePactlyJwt(DISPUTE_RESOLVER_ADMIN_WALLET));
+    const admin = headers(await sessionJwt(DISPUTE_RESOLVER_ADMIN_WALLET));
     const call = async (method: string, path: string, body: unknown = {}) => {
       const response = await app.request(path, { method, headers: admin, body: JSON.stringify(body) });
       assert.ok(response.ok, `${path}: ${response.status} ${await response.clone().text()}`);
@@ -354,7 +355,7 @@ test("every admin action is recorded", async () => {
 
     const created = await app.request("/me/provider/application", {
       method: "POST",
-      headers: headers(await issuePactlyJwt("GAPPLICANT")),
+      headers: headers(await sessionJwt("GAPPLICANT")),
       body: JSON.stringify({
         name: "Atelier", title: "Barber", categoryId: await seedCategory(result), location: "Istanbul",
         serviceDescription: "Cut and beard in a two-chair shop, forty minutes, walk-ins welcome.", sessionFormat: "in_person",
@@ -520,7 +521,7 @@ test("admins read a booking's full trail and the head; a party gets a reduced on
 
     const app = createApp(result.db, { escrowAdapter: adapter });
     const get = async (path: string, wallet: string) => {
-      const response = await app.request(path, { headers: headers(await issuePactlyJwt(wallet)) });
+      const response = await app.request(path, { headers: headers(await sessionJwt(wallet)) });
       return { status: response.status, body: (await response.json()) as { entries: Record<string, unknown>[]; head: unknown } };
     };
     const full = await get(`/admin/bookings/${bookingId}/audit`, DISPUTE_RESOLVER_ADMIN_WALLET);
