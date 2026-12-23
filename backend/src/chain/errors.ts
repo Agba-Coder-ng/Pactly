@@ -18,7 +18,7 @@ export class ChainConfigError extends Error {
 
 /**
  * One-to-one with `contracts/escrow/src/error.rs`'s `Error` enum. Discriminant
- * numbers are the contract's own and must never be renumbered, since
+ * numbers are the contract's own (1-9, 16-17, 100-102) and must never be renumbered, since
  * `error.rs`'s own doc comment makes the same promise on the Rust side.
  */
 export const CONTRACT_ERROR_CONDITIONS = [
@@ -33,6 +33,9 @@ export const CONTRACT_ERROR_CONDITIONS = [
   "TooEarly",
   "DeadlinePassed",
   "RescheduleLimitReached",
+  "NoPendingAdmin",
+  "InvalidAdmin",
+  "Paused",
 ] as const;
 
 export type ContractErrorCondition = (typeof CONTRACT_ERROR_CONDITIONS)[number];
@@ -49,6 +52,9 @@ const CONTRACT_ERROR_BY_CODE: Readonly<Record<number, ContractErrorCondition>> =
   9: "TooEarly",
   16: "DeadlinePassed",
   17: "RescheduleLimitReached",
+  100: "NoPendingAdmin",
+  101: "InvalidAdmin",
+  102: "Paused",
 };
 
 /** The condition named in plain language, for the error message a caller
@@ -68,10 +74,13 @@ const CONTRACT_ERROR_DESCRIPTIONS: Readonly<Record<ContractErrorCondition, strin
   TooEarly: "the free-cancellation window has not closed yet",
   DeadlinePassed: "the booking's current cancellation deadline has already passed",
   RescheduleLimitReached: "the booking has already been rescheduled as many times as the contract allows",
+  NoPendingAdmin: "there is no pending administrator proposal",
+  InvalidAdmin: "the proposed administrator is not a valid replacement",
+  Paused: "new escrow bookings are paused",
 };
 
 /** A contract call the chain itself refused -- `.condition` names exactly
- * which of the conditions in `error.rs`, so a caller can branch on it
+ * which condition in `error.rs` occurred, so a caller can branch on it
  * without parsing `.message`. */
 export class ChainContractError extends Error {
   constructor(public readonly condition: ContractErrorCondition) {
@@ -110,7 +119,7 @@ export function contractErrorConditionForCode(code: number): ContractErrorCondit
 
 /** Translates a raw Soroban host error message into the typed error a
  * chain client function should throw: a {@link ChainContractError} naming
- * the condition when the message describes one of the contract's own nine
+ * the condition when the message describes one of the contract's own
  * errors, a {@link ChainRequestError} for anything else (an unrecognized
  * code, a host trap, a network-shaped failure). */
 export function translateHostErrorMessage(message: string): ChainContractError | ChainRequestError {
