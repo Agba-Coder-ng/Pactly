@@ -12,7 +12,7 @@ import { getCashOut } from "../src/services/cashOut.js";
 import { declineHold, holdSlot } from "../src/services/booking.js";
 import { getProviderProfileById } from "../src/db/providerProfiles.js";
 import { getBookingById } from "../src/db/bookings.js";
-import { insertCashOut, getCashOutById } from "../src/db/cashOuts.js";
+import { insertCashOutSync, getCashOutById } from "../src/db/cashOuts.js";
 import { upsertAnchorJwt } from "../src/db/anchorJwts.js";
 import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
 import { listAnchorStatusTransitions } from "../src/db/anchorPoll.js";
@@ -190,7 +190,7 @@ test("a cash-out completes from the runner and GET reads the stored row", async 
     const provider = Keypair.random().publicKey();
     await seedProviderProfile(result, { walletAddress: provider, isApproved: true });
     const now = Math.floor(Date.now() / 1000);
-    await insertCashOut(result.db, {
+    insertCashOutSync(result.db, {
       id: "cash-1",
       providerWalletAddress: provider,
       anchorTransactionId: "wd-1",
@@ -228,7 +228,7 @@ test("an expired cash-out token marks the payout and GET makes no anchor call", 
     const provider = Keypair.random().publicKey();
     await seedProviderProfile(result, { walletAddress: provider, isApproved: true });
     const now = Math.floor(Date.now() / 1000);
-    await insertCashOut(result.db, {
+    insertCashOutSync(result.db, {
       id: "cash-2",
       providerWalletAddress: provider,
       anchorTransactionId: "wd-2",
@@ -267,7 +267,7 @@ test("a failed cash-out is stored by the runner", async () => {
     const provider = Keypair.random().publicKey();
     await seedProviderProfile(result, { walletAddress: provider, isApproved: true });
     const now = Math.floor(Date.now() / 1000);
-    await insertCashOut(result.db, {
+    insertCashOutSync(result.db, {
       id: "cash-3",
       providerWalletAddress: provider,
       anchorTransactionId: "wd-3",

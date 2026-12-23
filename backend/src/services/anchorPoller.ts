@@ -15,7 +15,8 @@ import {
   setDepositNeedsReauth,
 } from "../db/anchorPoll.js";
 import { extendHoldExpiresAt, getBookingById, setAnchorDeposit, type BookingRow } from "../db/bookings.js";
-import { getCashOutById, updateCashOut, type CashOutRow } from "../db/cashOuts.js";
+import { appendAuditEntrySync, auditedTransaction } from "../db/auditLog.js";
+import { getCashOutById, updateCashOutSync, type CashOutRow } from "../db/cashOuts.js";
 import type { Db } from "../db/client.js";
 import { recordEscrowEventForBothParties } from "../db/escrowEvents.js";
 import { getProviderProfileById } from "../db/providerProfiles.js";
@@ -150,12 +151,25 @@ async function applyCashOutStatus(db: Db, row: CashOutRow, anchorStatus: string,
   else if (releaseReason(anchorStatus)) status = "failed";
   else status = row.paymentTxHash ? "sent" : "waiting";
 
-  await updateCashOut(db, row.id, {
-    anchorStatus,
-    status,
-    reason: status === "failed" ? (message ?? "The payout did not go through.") : null,
-    moreInfoUrl: row.moreInfoUrl,
-    updatedAt: nowSeconds,
+  // Same write and audit entry as the cash-out view's own refresh.
+  auditedTransaction(db, (tx) => {
+    updateCashOutSync(tx, row.id, {
+      anchorStatus,
+      status,
+      reason: status === "failed" ? (message ?? "The payout did not go through.") : null,
+      moreInfoUrl: row.moreInfoUrl,
+      updatedAt: nowSeconds,
+    });
+    if (status !== row.status && (status === "paid_out" || status === "failed")) {
+      appendAuditEntrySync(tx, {
+        actorWallet: null,
+        role: "system",
+        action: `cash-out.${status}`,
+        target: { type: "cash-out", id: row.id },
+        txHash: row.paymentTxHash ?? undefined,
+        detail: { amount: row.amount },
+      });
+    }
   });
   if (row.anchorStatus !== anchorStatus) {
     await recordAnchorStatusTransition(db, "cash-out", row.id, row.anchorStatus, anchorStatus, nowSeconds);
