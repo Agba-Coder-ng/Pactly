@@ -18,6 +18,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { runRunnerTicksOnce, startRunner } from "../src/runner.js";
+import { configureTrustlessWorkCircuit, resetTrustlessWorkCircuit } from "../src/escrow/trustless-work/circuit.js";
+import { saveCircuitRecord } from "../src/db/trustlessWorkCircuit.js";
 import { openDatabase, type Db } from "../src/db/client.js";
 import { getJob, listJobStatus, tryAcquireJobLease } from "../src/db/jobs.js";
 import { JOB_NAMES, type JobContext, type JobDefinition } from "../src/jobs/registry.js";
@@ -466,7 +468,7 @@ test("the job listing shows registered jobs that never ran and rows for jobs no 
     result.sqlite.prepare(`INSERT INTO jobs (name, run_count) VALUES ('retired-job', 3)`).run();
     const listing = listJobStatus(result.db, JOB_NAMES);
     const byName = new Map(listing.map((row) => [row.name, row]));
-    assert.deepEqual([...byName.keys()], ["event-worker", "hold-expiry", "native-reconciler", "reconciler", "retired-job"]);
+    assert.deepEqual([...byName.keys()], ["anchor-poll", "event-worker", "hold-expiry", "native-reconciler", "reconciler", "retired-job"]);
     assert.equal(byName.get("hold-expiry")?.runCount, 1);
     assert.equal(byName.get("reconciler")?.runCount, 0, "registered but never run");
     assert.equal(byName.get("reconciler")?.registered, true);
@@ -498,7 +500,8 @@ test("GET /admin/jobs lists the job table to an admin and 404s for anyone else",
       const allowed = await app.request("/admin/jobs", { headers: { authorization: `Bearer ${await sessionJwt(admin)}` } });
       assert.equal(allowed.status, 200);
       const body = (await allowed.json()) as { jobs: Array<{ name: string; runCount: number; registered: boolean }> };
-      assert.deepEqual(body.jobs.map((row) => row.name), ["event-worker", "hold-expiry", "native-reconciler", "reconciler"]);
+      assert.deepEqual(body.jobs.map((row) => row.name), ["anchor-poll", "event-worker", "hold-expiry", "native-reconciler", "reconciler"]);
+      assert.equal(body.jobs.find((row) => row.name === "hold-expiry")?.runCount, 1);
       assert.equal(body.jobs.find((row) => row.name === "hold-expiry")?.runCount, 1);
       const refused = await app.request("/admin/jobs", { headers: { authorization: `Bearer ${await sessionJwt("GSOMEONEELSE")}` } });
       assert.equal(refused.status, 404);
@@ -506,6 +509,40 @@ test("GET /admin/jobs lists the job table to an admin and 404s for anyone else",
       config.adminWallets.splice(config.adminWallets.indexOf(admin), 1);
     }
   } finally {
+    closeDatabase(result);
+  }
+});
+
+test("runRunnerTicksOnce skips the reconciler when the circuit is open", async () => {
+  resetTrustlessWorkCircuit();
+  const result = openTestDatabase();
+  try {
+    const providerProfileId = await seedProviderProfile(result);
+    const bookingId = await seedBooking(result, { providerProfileId });
+    await updateEscrowContractId(result.db, bookingId, fakeContractId());
+    configureTrustlessWorkCircuit({ db: result.db, failureThreshold: 1, openMs: 60_000 });
+    await saveCircuitRecord(result.db, {
+      state: "open",
+      consecutiveFailures: 5,
+      openedAtMs: Date.now(),
+      probeInFlight: false,
+      lastReconcileAtMs: null,
+    });
+
+    let listed = false;
+    const logs: string[] = [];
+    await runRunnerTicksOnce(result.db, {
+      log: (message) => logs.push(message),
+      reconcilerConfigComplete: () => true,
+      listEscrows: async () => {
+        listed = true;
+        return { data: [], hasMore: false, nextCursor: null };
+      },
+    });
+    assert.equal(listed, false, "an open breaker must skip the Trustless Work list call");
+    assert.ok(logs.some((message) => message.includes("circuit is open")));
+  } finally {
+    resetTrustlessWorkCircuit();
     closeDatabase(result);
   }
 });

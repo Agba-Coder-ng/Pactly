@@ -8,8 +8,15 @@
  */
 import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/escrow-js";
 
+import type { AnchorFetchLike } from "../anchor/http.js";
 import type { Db } from "../db/client.js";
 import { runReconcilerOnce } from "../escrow/trustless-work/reconciler.js";
+import { pollAnchorTransfersOnce } from "../services/anchorPoller.js";
+import {
+  bindTrustlessWorkCircuit,
+  isTrustlessWorkCircuitBlocking,
+  markReconcileCompleted,
+} from "../escrow/trustless-work/circuit.js";
 import { purgeRotatedRenewals, revokeIdlePactlySessions } from "../auth/sessions.js";
 import { purgeExpiredIdempotencyResponses } from "../http/idempotency.js";
 import { expireHolds } from "../services/booking.js";
@@ -51,11 +58,12 @@ export interface JobDefinition {
 
 /** The names of every job {@link buildJobRegistry} declares -- what the
  * admin listing reports as registered. */
-export const JOB_NAMES = ["reconciler", "hold-expiry", "event-worker", "native-reconciler"] as const;
+export const JOB_NAMES = ["reconciler", "hold-expiry", "anchor-poll", "event-worker", "native-reconciler"] as const;
 export type JobName = (typeof JOB_NAMES)[number];
 
 export const RECONCILER_INTERVAL_MS = 15_000;
 export const HOLD_EXPIRY_INTERVAL_MS = 30_000;
+export const ANCHOR_POLL_INTERVAL_MS = 15_000;
 /** Event worker cadence. The native reconciler runs slower than this. */
 export const EVENT_WORKER_INTERVAL_MS = 15_000;
 export const NATIVE_RECONCILER_INTERVAL_MS = 60_000;
@@ -68,6 +76,13 @@ export interface JobRegistryDeps {
   reconcilerPlatformAddress?: string;
   reconcilerIntervalMs?: number;
   holdExpiryIntervalMs?: number;
+  anchorPollIntervalMs?: number;
+  anchorFetch?: AnchorFetchLike;
+  now?: () => number;
+  /** When set, reconcile only this booking instead of every open booking. */
+  bookingId?: string;
+  /** Skip the Trustless Work reconcile (breaker open, or min interval). */
+  skipReconcile?: boolean;
   eventWorkerIntervalMs?: number;
   nativeReconcilerIntervalMs?: number;
   /** The native escrow contract; empty leaves both chain jobs idle. */
@@ -89,14 +104,15 @@ function definition(name: JobName, intervalMs: number, timeoutMs: number, run: J
   };
 }
 
-/** The two ticks the runner always had, unchanged in what they do: the
- * Trustless Work reconciler (skipped, logged once, while its config is
- * incomplete) and the hold-expiry double-sale sweep. */
+/** The runner ticks: the Trustless Work reconciler (skipped, logged once,
+ * while its config is incomplete), the hold-expiry double-sale sweep, and
+ * the anchor poll for open deposits and cash-outs. */
 export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
   const { db, log } = deps;
   let warnedConfigIncomplete = false;
 
   const reconciler = definition("reconciler", deps.reconcilerIntervalMs ?? RECONCILER_INTERVAL_MS, 60_000, async (context) => {
+    bindTrustlessWorkCircuit(db);
     if (!deps.reconcilerConfigComplete()) {
       if (!warnedConfigIncomplete) {
         log("[runner] reconciler tick skipped: Trustless Work config is incomplete (see .env.example)");
@@ -105,6 +121,14 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
       return;
     }
     warnedConfigIncomplete = false;
+    if (deps.skipReconcile) {
+      log("[runner] reconciler tick skipped: circuit open or reconcile completed within the minimum interval");
+      return;
+    }
+    if (await isTrustlessWorkCircuitBlocking()) {
+      log("[runner] reconciler tick skipped: Trustless Work circuit is open");
+      return;
+    }
     const result = await runReconcilerOnce({
       db,
       // The reconciler reads every page from Trustless Work before it
@@ -116,6 +140,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
         return page;
       },
       log,
+      ...(deps.bookingId !== undefined ? { bookingId: deps.bookingId } : {}),
       ...(deps.reconcilerPlatformAddress !== undefined ? { platformAddress: deps.reconcilerPlatformAddress } : {}),
     });
     if (result.applied > 0 || result.anomalies > 0) {
@@ -124,6 +149,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
           `anomalies=${result.anomalies} skipped=${result.skipped}`,
       );
     }
+    await markReconcileCompleted();
   });
 
   const holdExpiry = definition("hold-expiry", deps.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS, 30_000, (context) => {
@@ -133,6 +159,15 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
     purgeRotatedRenewals(db);
     purgeExpiredIdempotencyResponses(db);
   });
+
+  const anchorPoll = definition("anchor-poll", deps.anchorPollIntervalMs ?? ANCHOR_POLL_INTERVAL_MS, 60_000, async (context) => {
+    context.assertLease();
+    await pollAnchorTransfersOnce(db, {
+      ...(deps.anchorFetch ? { fetchImpl: deps.anchorFetch } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+    });
+  });
+
 
   const eventWorker = definition("event-worker", deps.eventWorkerIntervalMs ?? EVENT_WORKER_INTERVAL_MS, 60_000, async (context) => {
     if (!deps.nativeContractId || !deps.runEventWorker) return;
@@ -159,5 +194,5 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
     },
   );
 
-  return [reconciler, holdExpiry, eventWorker, nativeReconciler];
+  return [reconciler, holdExpiry, anchorPoll, eventWorker, nativeReconciler];
 }
