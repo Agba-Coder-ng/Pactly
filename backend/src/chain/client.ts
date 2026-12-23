@@ -37,6 +37,7 @@ import {
 
 import { config } from "../config.js";
 import { ChainConfigError, ChainRequestError, translateHostErrorMessage } from "./errors.js";
+import { createRpcServer } from "./rpcServer.js";
 
 export interface ChainCallDeps {
   contractId: string;
@@ -82,7 +83,7 @@ function defaultDeps(overrides: Partial<ChainCallDeps>): ChainCallDeps {
   // (every unit test) never causes this to be built, let alone contacted.
   let server: rpc.Server | undefined;
   const getServer = (): rpc.Server => {
-    server ??= new rpc.Server(rpcUrl);
+    server ??= createRpcServer(rpcUrl);
     return server;
   };
   return {

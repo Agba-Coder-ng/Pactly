@@ -10,6 +10,7 @@
  * black-box startup test (`db.test.ts`) is unaffected: it still spawns the
  * real process and hits `/health` over the real port.
  */
+import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import { listJobStatus } from "./db/jobs.js";
 import { JOB_NAMES } from "./jobs/registry.js";
@@ -22,6 +23,8 @@ import {
   beginMoneyAssertion,
   finishMoneyAssertion,
   requireFreshAssertion,
+  ASSERTION_HEADER,
+  verifyMoneyAssertionToken,
   PasskeyNotRegisteredError,
 } from "./auth/assertion.js";
 import {
@@ -52,10 +55,12 @@ import {
   PasskeyKitSubmitError,
   submitPasskeyKitXdr,
 } from "./auth/passkeyKit.js";
+import { classifySponsoredCall, SponsorPolicyError } from "./auth/sponsorPolicy.js";
 import { beginWalletLogin, finishWalletLogin, WalletLoginError, type WalletLoginDeps } from "./auth/walletLogin.js";
 import { AccountFundingError, InvalidXdrError, NoCustodialAccountError } from "./custodial/errors.js";
 import { ensureAccountReady, ensureAccountReadyInBackground, type EnsureAccountReadyDeps } from "./custodial/funding.js";
 import { signXdrForWallet } from "./custodial/keys.js";
+import { classifySigningRequest, SigningPolicyError } from "./custodial/signingPolicy.js";
 import { getUserByWalletAddress } from "./db/users.js";
 import { getProviderProfileById } from "./db/providerProfiles.js";
 import { getSlotById } from "./db/availabilitySlots.js";
@@ -174,8 +179,8 @@ import {
   parseExportRange,
 } from "./services/bookingsExport.js";
 import { config } from "./config.js";
-import { applyRateLimits, clientIp, defaultRateLimitStore, type RateLimitSettings } from "./http/rateLimit.js";
-import { DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
+import { applyRateLimits, clientIp, defaultRateLimitStore, sponsorshipLimit, SPONSOR_PATH, type RateLimitSettings } from "./http/rateLimit.js";
+import { custodialSignatureAudit, DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
 import { listEscrowEventsForParties } from "./db/escrowEvents.js";
 
 import {
@@ -431,6 +436,9 @@ export interface CreateAppOptions {
    * `config` and share one process-wide store. A test passes its own
    * `store`/`now` so counts never leak between tests. */
   rateLimit?: Partial<RateLimitSettings>;
+  /** Snapshot-based adapters cannot serialize a shared sponsorship budget. */
+  passkeySponsorAvailable?: boolean;
+  submitSponsoredWallet?: typeof submitPasskeyKitXdr;
   walletLoginDeps?: WalletLoginDeps;
   walletLoginAvailable?: boolean;
 }
@@ -491,12 +499,15 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   // Per-IP limits on discovery reads and booking routes (429 + Retry-After,
   // same `{code, message}` envelope). Registered before every route so it
   // runs ahead of `requirePactlyAuth`. `/health` is not covered.
-  applyRateLimits(app, {
+  const rateLimit: RateLimitSettings = {
     discovery: { max: config.rateLimitDiscoveryMax, windowSeconds: config.rateLimitWindowSeconds },
     booking: { max: config.rateLimitBookingMax, windowSeconds: config.rateLimitWindowSeconds },
+    sponsorDeployment: { max: config.rateLimitSponsorDeployMax, windowSeconds: config.rateLimitWindowSeconds },
+    sponsorWallet: { max: config.rateLimitSponsorWalletMax, windowSeconds: config.rateLimitWindowSeconds },
     trustProxy: config.trustProxy,
     ...options.rateLimit,
-  });
+  };
+  applyRateLimits(app, rateLimit);
 
   app.get("/health", (c) => c.json({ status: "ok" }));
 
@@ -612,16 +623,35 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
 
   // Stellar Passkey Kit: browser creates/connects a C… smart wallet; this
   // backend fee-sponsors the deploy and issues a JWT for the G… rail.
-  app.post("/auth/passkey-kit/submit", async (c) => {
+  app.get("/auth/passkey-kit/config", (c) => c.json({ walletWasmHash: config.passkeyWalletWasmHash }));
+
+  app.post(SPONSOR_PATH, bodyLimit({ maxSize: 65_536, onError: (c) =>
+    c.json({ code: "SPONSOR_INVALID_XDR", message: "The envelope is too large." }, 413),
+  }), async (c) => {
+    const auth = c.req.header("Authorization");
+    let wallet: string | undefined;
+    if (auth?.startsWith("Bearer ")) {
+      wallet = (await verifyPactlyJwt(auth.slice(7)).catch(() => undefined))?.walletAddress;
+    }
+    const retry = sponsorshipLimit(c, rateLimit, wallet);
+    if (retry !== undefined) {
+      c.header("Retry-After", String(retry));
+      return c.json({ code: "RATE_LIMITED", message: "Too many sponsorship requests. Try again shortly." }, 429);
+    }
+    if (auth && !wallet) return c.json({ code: "invalid_token", message: "Sign in again to sponsor this call." }, 401);
     const body = await c.req.json().catch(() => undefined);
     const xdr = typeof body?.xdr === "string" ? body.xdr : undefined;
-    if (!xdr) {
-      return c.json({ code: "invalid_request", message: "xdr is required." }, 400);
-    }
+    if (!xdr) return c.json({ code: "invalid_request", message: "xdr is required." }, 400);
     try {
-      const result = await submitPasskeyKitXdr(xdr);
-      return c.json(result);
+      const call = classifySponsoredCall(xdr, wallet, clientIp(c, rateLimit.trustProxy));
+      if (options.passkeySponsorAvailable === false) {
+        throw new SponsorPolicyError("SPONSOR_UNAVAILABLE", "Sponsorship is unavailable on this deployment.", 503);
+      }
+      return c.json(await (options.submitSponsoredWallet ?? submitPasskeyKitXdr)(db, call));
     } catch (error) {
+      if (error instanceof SponsorPolicyError) {
+        return c.json({ code: error.code, message: error.message }, error.status);
+      }
       if (error instanceof PasskeyKitSubmitError) {
         return c.json({ code: "PASSKEY_KIT_SUBMIT", message: error.message }, 502);
       }
@@ -747,16 +777,47 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * one place a user's secret is ever used, and only for the wallet the
    * JWT names (there is no wallet field in the body to substitute). */
   app.post("/me/sign", requirePactlyAuth, async (c) => {
+    const walletAddress = c.get("walletAddress");
+    const now = options.rateLimit?.now?.() ?? Date.now();
+    const limit = (options.rateLimit?.store ?? defaultRateLimitStore).hit(`custodial-sign:${walletAddress}`, 60_000, now);
+    if (limit.count > 30) {
+      c.header("Retry-After", String(Math.ceil((limit.resetAtMs - now) / 1_000)));
+      return c.json({ code: "SIGNING_RATE_LIMITED", message: "Too many signing requests. Try again shortly." }, 429);
+    }
     const body = await c.req.json().catch(() => undefined);
     const unsignedXdr = typeof body?.unsignedXdr === "string" ? body.unsignedXdr : undefined;
-    const passkeyContractId = typeof body?.passkeyContractId === "string" ? body.passkeyContractId : undefined;
-    if (!unsignedXdr) {
-      return c.json({ code: "invalid_request", message: "unsignedXdr is required." }, 400);
+    if (!unsignedXdr || unsignedXdr.length > 100_000) {
+      return c.json({ code: "invalid_request", message: "A valid unsignedXdr is required." }, 400);
+    }
+    if (body.passkeyContractId !== undefined && typeof body.passkeyContractId !== "string") {
+      return c.json({ code: "invalid_request", message: "Invalid passkey contract ID." }, 400);
+    }
+    const passkeyContractId = body.passkeyContractId as string | undefined;
+    if (!passkeyContractId && !(await getUserByWalletAddress(db, walletAddress))) {
+      return c.json({ code: "NO_CUSTODIAL_ACCOUNT", message: "No Pactly account holds this wallet." }, 404);
     }
     try {
-      const signedXdr = await signXdrForWallet(db, c.get("walletAddress"), unsignedXdr, { passkeyContractId });
+      const decision = await classifySigningRequest(
+        db, walletAddress, unsignedXdr, passkeyContractId, localDepositDeps.tomlFetch ?? localDepositDeps.fetchImpl,
+      );
+      if (decision.freshAssertion) {
+        const token = c.req.header(ASSERTION_HEADER);
+        if (!token) return c.json({ code: "ASSERTION_REQUIRED", message: "Confirm this action with your passkey." }, 403);
+        const assertion = await verifyMoneyAssertionToken(token).catch(() => null);
+        if (assertion?.walletAddress !== walletAddress) {
+          return c.json({ code: "ASSERTION_STALE", message: "Confirm again to continue." }, 403);
+        }
+      }
+      const signedXdr = await signXdrForWallet(db, walletAddress, unsignedXdr, { passkeyContractId });
+      await db.insert(custodialSignatureAudit).values({
+        id: randomUUID(), walletAddress, classification: decision.classification,
+        transactionHash: decision.hash, signedAt: Math.floor(Date.now() / 1000),
+      }).run();
       return c.json({ signedXdr });
     } catch (error) {
+      if (error instanceof SigningPolicyError) {
+        return c.json({ code: error.code, message: error.message }, 403);
+      }
       if (error instanceof NoCustodialAccountError) {
         return c.json({ code: "NO_CUSTODIAL_ACCOUNT", message: error.message }, 404);
       }
