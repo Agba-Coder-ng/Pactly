@@ -17,6 +17,7 @@
  * the credential and this module looks it up by id.
  */
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -39,10 +40,9 @@ import {
   insertWebauthnChallenge,
   updatePasskeyCounter,
 } from "../db/users.js";
+import { passkeyCredentials } from "../db/schema.js";
 import { issuePactlyJwt } from "./challenge.js";
 import { PasskeyChallengeExpiredError, PasskeyInvalidError, PasskeyUnknownError } from "./errors.js";
-import { eq } from "drizzle-orm";
-import { passkeyCredentials } from "../db/schema.js";
 
 const RP_NAME = "Pactly";
 /** How long a ceremony's challenge stays valid between `/options` and
@@ -62,8 +62,8 @@ const WAIT_MULTIPLIER_SECONDS = 30;
  * the limit the user is and the WAIT_MULTIPLIER_SECONDS constant. */
 function checkPasskeyFailureLimit(
   failedAttempts: number,
-  failuresResetAt: number | undefined,
-): { overLimit: boolean; waitMs: number | null } {
+  failuresResetAt: number | null,
+): { overLimit: false; waitMs: null } | { overLimit: true; waitMs: number } {
   if (failedAttempts <= MAX_FAILED_ATTEMPTS) {
     return { overLimit: false, waitMs: null };
   }
@@ -324,7 +324,7 @@ export async function finishPasskeyLoginWithLimit(
   // Check failure limit before attempting verification
   const failureCheck = checkPasskeyFailureLimit(
     credential.failedAttempts,
-    credential.failuresResetAt ?? undefined,
+    credential.failuresResetAt,
   );
   if (failureCheck.overLimit) {
     return { overLimit: true, waitMs: failureCheck.waitMs ?? 0 };
