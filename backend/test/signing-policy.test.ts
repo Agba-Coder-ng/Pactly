@@ -1,4 +1,5 @@
 import "./testConfigEnv.js";
+import { sessionAssertion, sessionJwt } from "./helpers.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Account, Asset, BASE_FEE, Keypair, Networks, Operation, StrKey, TransactionBuilder, WebAuth } from "@stellar/stellar-sdk";
@@ -39,7 +40,7 @@ async function fixture() {
     encryptedSecret: encryptSecret(wallet.secret()), createdAt: 1,
   });
   const app = createApp(result.db, { localDepositDeps: { tomlFetch }, rateLimit: { store: new RateLimitStore() } });
-  const token = await issuePactlyJwt(wallet.publicKey());
+  const token = await sessionJwt(wallet.publicKey());
   function sign(unsignedXdr: string, assertionToken?: string, passkeyContractId?: string) {
     return app.request("/me/sign", {
       method: "POST",
@@ -93,10 +94,10 @@ test("requires a fresh matching confirmation and the stored hash for a cash out"
     const missing = await result.sign(payment.toXDR());
     assert.equal(missing.status, 403);
     assert.equal((await missing.json() as { code: string }).code, "ASSERTION_REQUIRED");
-    const other = await issueMoneyAssertionToken(issuer.publicKey());
+    const other = await sessionAssertion(issuer.publicKey());
     const stale = await result.sign(payment.toXDR(), other);
     assert.equal(stale.status, 403);
-    const matching = await issueMoneyAssertionToken(wallet.publicKey());
+    const matching = await sessionAssertion(wallet.publicKey());
     const different = build(Operation.payment({ destination: treasury, asset: usdc, amount: "10" }));
     assert.equal((await result.sign(different.toXDR(), matching)).status, 403);
     assert.equal((await result.sign(payment.toXDR(), matching)).status, 200);

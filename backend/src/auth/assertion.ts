@@ -158,6 +158,7 @@ export interface FinishedMoneyAssertion {
 export async function finishMoneyAssertion(
   db: Db,
   walletAddress: string,
+  sessionId: string,
   input: { assertionId: string; response: unknown },
   deps: PasskeyDeps = {},
 ): Promise<FinishedMoneyAssertion> {
@@ -219,13 +220,14 @@ export async function finishMoneyAssertion(
     updatePasskeyCounterSync(tx, credential.id, verification.authenticationInfo.newCounter);
     appendAuditEntrySync(tx, { actorWallet: walletAddress, role, action: "confirm.passkey", createdAt: nowMs(deps) });
   });
-  return { assertionToken: await issueMoneyAssertionToken(walletAddress, { now: new Date(nowMs(deps)) }) };
+  return { assertionToken: await issueMoneyAssertionToken(walletAddress, { now: new Date(nowMs(deps)), sessionId }) };
 }
 
 export interface IssueMoneyAssertionOptions {
   /** Injectable clock, mirroring `issuePactlyJwt` -- tests mint a stale or
    * future-skewed assertion without waiting. */
   now?: Date;
+  sessionId?: string;
 }
 
 /** Mints the short-lived token a money route accepts. `iat` is the moment
@@ -236,7 +238,7 @@ export async function issueMoneyAssertionToken(
 ): Promise<string> {
   const issuedAt = options.now ?? new Date();
   const expiresAt = new Date(issuedAt.getTime() + MONEY_ASSERTION_TTL_SECONDS * 1000);
-  return new SignJWT({ sub: walletAddress, aud: ASSERTION_AUDIENCE })
+  return new SignJWT({ sub: walletAddress, sid: options.sessionId, aud: ASSERTION_AUDIENCE })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt(Math.floor(issuedAt.getTime() / 1000))
     .setExpirationTime(expiresAt)
@@ -245,6 +247,7 @@ export async function issueMoneyAssertionToken(
 
 export interface VerifiedMoneyAssertion {
   walletAddress: string;
+  sessionId?: string;
 }
 
 /**
@@ -274,7 +277,7 @@ export async function verifyMoneyAssertionToken(
     if (skewMs > MONEY_ASSERTION_TTL_SECONDS * 1000) {
       throw new MoneyAssertionError();
     }
-    return { walletAddress: payload.sub };
+    return { walletAddress: payload.sub, sessionId: typeof payload.sid === "string" ? payload.sid : undefined };
   } catch (error) {
     if (error instanceof MoneyAssertionError) {
       throw error;
@@ -298,7 +301,7 @@ export async function requireFreshAssertion(c: Context<{ Variables: Variables }>
   }
   try {
     const verified = await verifyMoneyAssertionToken(token);
-    if (verified.walletAddress !== walletAddress) {
+    if (verified.walletAddress !== walletAddress || verified.sessionId !== c.get("sessionId")) {
       throw new MoneyAssertionError();
     }
   } catch {
