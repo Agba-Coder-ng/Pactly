@@ -68,7 +68,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
       bindTrustlessWorkCircuit(database.db);
       const root = new Hono();
-      root.route("/api", createApp(database.db, { walletLoginAvailable: false }));
+      root.route("/api", createApp(database.db, { passkeySponsorAvailable: false, walletLoginAvailable: false }));
       const listen = getRequestListener(async (request) => {
         const url = new URL(request.url);
         if (url.pathname.includes("/bookings") || url.pathname === "/api/health") {

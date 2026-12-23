@@ -228,7 +228,11 @@ export async function callTrustlessWork<T>(fn: () => Promise<T>, options: Trustl
       await recordTrustlessWorkSuccess();
       return result;
     } catch (error) {
-      if (error instanceof EscrowConfigError) throw error;
+      if (error instanceof EscrowConfigError) {
+        // Not an outage, but a half-open probe claimed above must be released.
+        await recordTrustlessWorkAuthFailure();
+        throw error;
+      }
       const translated =
         error instanceof EscrowApiError || error instanceof EscrowRequestError || error instanceof EscrowConfigError
           ? error

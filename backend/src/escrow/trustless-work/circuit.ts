@@ -169,7 +169,11 @@ export async function admitTrustlessWorkCall(): Promise<void> {
     throw new EscrowCircuitOpenError(retryAfterSeconds(record, now));
   }
 
-  // half-open: only the probe may proceed
+  // half-open: only the probe may proceed. A probe that never reported back
+  // (a crash, a lost timeout) is given up after one more cool-down.
+  if (record.probeInFlight && record.openedAtMs !== null && now - record.openedAtMs >= 2 * runtime.openMs) {
+    await runtime.store.save({ ...record, probeInFlight: false });
+  }
   const claimed = await runtime.store.claimProbe();
   if (!claimed) {
     throw new EscrowCircuitOpenError(retryAfterSeconds(record, now));

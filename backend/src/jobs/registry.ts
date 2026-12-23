@@ -15,6 +15,7 @@ import {
   isTrustlessWorkCircuitBlocking,
   markReconcileCompleted,
 } from "../escrow/trustless-work/circuit.js";
+import { purgeExpiredIdempotencyResponses } from "../http/idempotency.js";
 import { expireHolds } from "../services/booking.js";
 
 /** Thrown by {@link JobContext.assertLease} once the job's lease is gone:
@@ -138,6 +139,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
   const holdExpiry = definition("hold-expiry", deps.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS, 30_000, (context) => {
     context.assertLease();
     expireHolds(db, Math.floor(Date.now() / 1000), log);
+    purgeExpiredIdempotencyResponses(db);
   });
 
   return [reconciler, holdExpiry];

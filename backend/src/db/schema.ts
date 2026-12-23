@@ -17,6 +17,20 @@
 import { sql } from "drizzle-orm";
 import { sqliteTable, text, integer, index, primaryKey, unique } from "drizzle-orm/sqlite-core";
 
+export const idempotencyResponses = sqliteTable("idempotency_responses", {
+  walletAddress: text("wallet_address").notNull(),
+  key: text("key").notNull(),
+  method: text("method").notNull(),
+  path: text("path").notNull(),
+  bodyHash: text("body_hash").notNull(),
+  status: integer("status"),
+  responseBody: text("response_body"),
+  expiresAt: integer("expires_at").notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.walletAddress, table.key] }),
+  index("idx_idempotency_responses_expires_at").on(table.expiresAt),
+]);
+
 /** Initial set: therapy and wellbeing, education and lessons, consulting,
  * fitness and beauty (PRD Data Model Additions). Story 5.8: admin can hide
  * a category from discovery and new applications while keeping existing
@@ -1086,9 +1100,30 @@ export const trustlessWorkCircuit = sqliteTable("trustless_work_circuit", {
   lastReconcileAtMs: integer("last_reconcile_at_ms"),
 });
 
+export const custodialSignatureAudit = sqliteTable("custodial_signature_audit", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  classification: text("classification").notNull(),
+  transactionHash: text("transaction_hash").notNull(),
+  signedAt: integer("signed_at").notNull(),
+});
+
 export const walletLoginFailures = sqliteTable("wallet_login_failures", {
   bucket: text("bucket").primaryKey(),
   count: integer("count").notNull(),
   blockedUntil: integer("blocked_until").notNull(),
   expiresAt: integer("expires_at").notNull(),
 });
+
+export const sponsorSubmissions = sqliteTable("sponsor_submissions", {
+  id: text("id").primaryKey(),
+  day: text("day").notNull(),
+  classification: text("classification").notNull(),
+  caller: text("caller").notNull(),
+  hash: text("hash").notNull(),
+  reservedFee: integer("reserved_fee").notNull(),
+  chargedFee: integer("charged_fee"),
+  state: text("state").notNull().default("pending"),
+}, (table) => [
+  index("idx_sponsor_submissions_day").on(table.day),
+]);
