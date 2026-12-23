@@ -12,6 +12,7 @@
 import { getCursor, setCursor } from "../db/cursor.js";
 import { getBookingById, recordVerifiedSessionCountedSync, updateEscrowStateSync } from "../db/bookings.js";
 import { insertProcessedEventIfNewSync } from "../db/processedEvents.js";
+import { appendAuditEntrySync, auditedTransaction } from "../db/auditLog.js";
 import type { Db, DbOrTx } from "../db/client.js";
 import type { EscrowState } from "../db/schema.js";
 import type { ChainEvent, EventName, FetchEvents } from "./events.js";
@@ -73,7 +74,7 @@ export async function processEvent(
   // Synchronous throughout, per better-sqlite3's transaction contract: an
   // `await` inside this callback would let the driver COMMIT before the
   // awaited write actually ran.
-  const isNew = db.transaction((tx) => {
+  const isNew = auditedTransaction(db, (tx) => {
     const inserted = insertProcessedEventIfNewSync(tx, {
       bookingId: event.bookingId,
       eventType: event.eventType,
@@ -92,6 +93,15 @@ export async function processEvent(
       if (event.eventType === "released") {
         recordVerifiedSessionCountedSync(tx, event.bookingId, booking.providerProfileId, Math.floor(Date.now() / 1000));
       }
+    }
+    if (inserted) {
+      appendAuditEntrySync(tx, {
+        actorWallet: null,
+        role: "system",
+        action: `chain.${event.eventType}`,
+        target: { type: "booking", id: event.bookingId },
+        detail: { amount: event.amount.toString(), ledgerSeq: String(event.ledger) },
+      });
     }
     return inserted;
   });

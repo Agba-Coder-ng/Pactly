@@ -18,7 +18,7 @@ export class ChainConfigError extends Error {
 
 /**
  * One-to-one with `contracts/escrow/src/error.rs`'s `Error` enum. Discriminant
- * numbers are the contract's own (1-9, 16-17, 100-102) and must never be renumbered, since
+ * numbers are the contract's own (1-9, 16-19, 100-102) and must never be renumbered, since
  * `error.rs`'s own doc comment makes the same promise on the Rust side.
  */
 export const CONTRACT_ERROR_CONDITIONS = [
@@ -33,6 +33,8 @@ export const CONTRACT_ERROR_CONDITIONS = [
   "TooEarly",
   "InvalidDisputeOpener",
   "InvalidResolutionAmounts",
+  "DeadlinePassed",
+  "RescheduleLimitReached",
   "NoPendingAdmin",
   "InvalidAdmin",
   "Paused",
@@ -52,6 +54,8 @@ const CONTRACT_ERROR_BY_CODE: Readonly<Record<number, ContractErrorCondition>> =
   9: "TooEarly",
   16: "InvalidDisputeOpener",
   17: "InvalidResolutionAmounts",
+  18: "DeadlinePassed",
+  19: "RescheduleLimitReached",
   100: "NoPendingAdmin",
   101: "InvalidAdmin",
   102: "Paused",
@@ -74,6 +78,8 @@ const CONTRACT_ERROR_DESCRIPTIONS: Readonly<Record<ContractErrorCondition, strin
   TooEarly: "the free-cancellation window has not closed yet",
   InvalidDisputeOpener: "only the booking's client or professional may open a dispute",
   InvalidResolutionAmounts: "the resolution must distribute the full deposit with non-negative amounts",
+  DeadlinePassed: "the booking's current cancellation deadline has already passed",
+  RescheduleLimitReached: "the booking has already been rescheduled as many times as the contract allows",
   NoPendingAdmin: "there is no pending administrator proposal",
   InvalidAdmin: "the proposed administrator is not a valid replacement",
   Paused: "new escrow bookings are paused",

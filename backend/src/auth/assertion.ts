@@ -28,6 +28,7 @@ import { SignJWT, jwtVerify } from "jose";
 import type { Context, Next } from "hono";
 
 import { config } from "../config.js";
+import { appendAuditEntrySync, auditedTransaction } from "../db/auditLog.js";
 import type { Db } from "../db/client.js";
 import {
   consumeWebauthnChallenge,
@@ -36,8 +37,10 @@ import {
   getUserByWalletAddress,
   insertWebauthnChallenge,
   listPasskeyCredentialsByUserId,
-  updatePasskeyCounter,
+  updatePasskeyCounterSync,
 } from "../db/users.js";
+import { getProviderProfileByWallet } from "../db/providerProfiles.js";
+import type { AuditRole } from "../db/schema.js";
 import { PasskeyInvalidError, PasskeyUnknownError } from "./errors.js";
 import type { PasskeyDeps } from "./passkey.js";
 import type { Variables } from "../app.js";
@@ -205,7 +208,17 @@ export async function finishMoneyAssertion(
     throw new PasskeyInvalidError();
   }
 
-  await updatePasskeyCounter(db, credential.id, verification.authenticationInfo.newCounter);
+  const role: AuditRole = config.adminWallets.includes(walletAddress)
+    ? "admin"
+    : (await getProviderProfileByWallet(db, walletAddress))
+      ? "provider"
+      : "client";
+  // The ceremony is not tied to one booking, so neither is its entry; the
+  // actions it allows are the same wallet's within the next five minutes.
+  auditedTransaction(db, (tx) => {
+    updatePasskeyCounterSync(tx, credential.id, verification.authenticationInfo.newCounter);
+    appendAuditEntrySync(tx, { actorWallet: walletAddress, role, action: "confirm.passkey", createdAt: nowMs(deps) });
+  });
   return { assertionToken: await issueMoneyAssertionToken(walletAddress, { now: new Date(nowMs(deps)) }) };
 }
 

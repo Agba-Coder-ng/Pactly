@@ -158,7 +158,9 @@ export async function admitTrustlessWorkCall(): Promise<void> {
 
   if (record.state === "open") {
     if (record.openedAtMs !== null && now - record.openedAtMs >= runtime.openMs) {
-      const halfOpen: CircuitRecord = { ...record, state: "half-open", probeInFlight: false };
+      // `openedAtMs` restarts with the probe, so a probe that never reports
+      // back can be told apart from one still running.
+      const halfOpen: CircuitRecord = { ...record, state: "half-open", probeInFlight: false, openedAtMs: now };
       await persist(halfOpen, "open");
       const claimed = await runtime.store.claimProbe();
       if (!claimed) {
@@ -170,8 +172,10 @@ export async function admitTrustlessWorkCall(): Promise<void> {
   }
 
   // half-open: only the probe may proceed. A probe that never reported back
-  // (a crash, a lost timeout) is given up after one more cool-down.
-  if (record.probeInFlight && record.openedAtMs !== null && now - record.openedAtMs >= 2 * runtime.openMs) {
+  // (a crash, a lost timeout) is given up once it has outlived its own
+  // timeout budget plus one more cool-down.
+  const probeBudgetMs = runtime.timeoutMs * (runtime.readRetries + 1) + runtime.retryDelayMs * runtime.readRetries;
+  if (record.probeInFlight && record.openedAtMs !== null && now - record.openedAtMs >= runtime.openMs + probeBudgetMs) {
     await runtime.store.save({ ...record, probeInFlight: false });
   }
   const claimed = await runtime.store.claimProbe();
