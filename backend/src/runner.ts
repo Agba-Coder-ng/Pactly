@@ -58,6 +58,10 @@ export interface StartRunnerOptions {
   reconcilerPlatformAddress?: string;
   anchorPollIntervalMs?: number;
   anchorFetch?: AnchorFetchLike;
+  /** When set, reconcile only this booking instead of every open booking. */
+  bookingId?: string;
+  /** Skip the Trustless Work reconcile (breaker open, or min interval). */
+  skipReconcile?: boolean;
   /** Replaces the registry's jobs (tests only: the registry is the one
    * place real jobs are declared). */
   jobs?: JobDefinition[];
@@ -172,6 +176,8 @@ function resolveRegistryJobs(db: Db, options: StartRunnerOptions, log: (message:
       ...(options.anchorPollIntervalMs !== undefined ? { anchorPollIntervalMs: options.anchorPollIntervalMs } : {}),
       ...(options.anchorFetch !== undefined ? { anchorFetch: options.anchorFetch } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
+      ...(options.bookingId !== undefined ? { bookingId: options.bookingId } : {}),
+      ...(options.skipReconcile !== undefined ? { skipReconcile: options.skipReconcile } : {}),
     })
   );
 }
