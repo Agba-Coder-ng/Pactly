@@ -12,6 +12,8 @@
  */
 import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
+import { listJobStatus } from "./db/jobs.js";
+import { JOB_NAMES } from "./jobs/registry.js";
 import { cors } from "hono/cors";
 import type { Context, Next } from "hono";
 
@@ -2600,6 +2602,13 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     const rows = await listAuditTrailForBooking(db, bookingId, Number.isSafeInteger(after) && after > 0 ? after : 0);
     return { rows, nextAfter: rows.length === AUDIT_TRAIL_PAGE_SIZE ? rows.at(-1)!.seq : null };
   }
+
+  // Issue #264: every background job's lease and history -- registered
+  // jobs that have never run are listed too, and rows left by a job since
+  // removed from the code are flagged `registered: false`.
+  app.get("/admin/jobs", requirePactlyAuth, requireAdmin, (c) => {
+    return c.json({ jobs: listJobStatus(db, JOB_NAMES) });
+  });
 
   app.post("/admin/applications/:id/decide", requirePactlyAuth, requireAdmin, async (c) => {
     const id = c.req.param("id");
