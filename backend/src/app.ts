@@ -13,7 +13,6 @@
 import { Hono } from "hono";
 import { listJobStatus } from "./db/jobs.js";
 import { JOB_NAMES } from "./jobs/registry.js";
-import { cors } from "hono/cors";
 import type { Context, Next } from "hono";
 
 import {
@@ -172,6 +171,7 @@ import {
   parseExportRange,
 } from "./services/bookingsExport.js";
 import { config } from "./config.js";
+import { corsAllowlist } from "./http/cors.js";
 import { applyRateLimits, type RateLimitSettings } from "./http/rateLimit.js";
 import { DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
 import { listEscrowEventsForParties } from "./db/escrowEvents.js";
@@ -429,6 +429,18 @@ export interface CreateAppOptions {
    * `config` and share one process-wide store. A test passes its own
    * `store`/`now` so counts never leak between tests. */
   rateLimit?: Partial<RateLimitSettings>;
+  /** Overrides `config.allowedOrigins` and `config.trustProxy` (tests). */
+  allowedOrigins?: string[];
+  trustProxy?: boolean;
+}
+
+/** TLS usually ends at a proxy, whose word counts only when it is trusted. */
+function servedOverHttps(c: Context, trustProxy: boolean): boolean {
+  if (trustProxy) {
+    const forwarded = c.req.header("X-Forwarded-Proto")?.split(",")[0]?.trim();
+    if (forwarded) return forwarded === "https";
+  }
+  return new URL(c.req.url).protocol === "https:";
 }
 
 export function createApp(db: Db, options: CreateAppOptions = {}): App {
@@ -450,30 +462,21 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   };
   const usdcTrustlineDeps = options.usdcTrustlineDeps ?? {};
 
-  // Security headers middleware -- sets three API headers (AC1) and ensures
-  // no wildcard CORS origin (AC3). Runs before every route.
+  // Security headers on every response. The API only ever answers with data,
+  // so its own policy lets a browser load nothing from it.
   app.use("*", async (c, next) => {
     await next();
     c.header("X-Content-Type-Options", "nosniff");
     c.header("Referrer-Policy", "no-referrer");
     c.header("X-Frame-Options", "DENY");
+    c.header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    if (servedOverHttps(c, options.trustProxy ?? config.trustProxy)) {
+      c.header("Strict-Transport-Security", "max-age=31536000");
+    }
   });
 
-  // CORS middleware -- allows same-origin requests and never sets a wildcard
-  // origin (AC3). In development, allows localhost; in production, only the
-  // request's own origin if it matches the deployed app pattern (Vercel).
-  app.use("*", cors({
-    origin: (origin) => {
-      // Allow localhost for development, or any origin that looks like a
-      // Vercel deployment. Never return "*" (AC3).
-      if (!origin) return "http://localhost:5173";
-      if (origin.includes("localhost") || origin.includes("127.0.0.1")) return origin;
-      if (origin.includes("vercel.app") || origin.match(/https?:\/\/[^/]+\.vercel\.app$/)) return origin;
-      // For any other origin, echo it back (same-origin) -- never "*"
-      return origin;
-    },
-    credentials: true,
-  }));
+  // Runs inside the header middleware above, so preflights get those too.
+  app.use("*", corsAllowlist(options.allowedOrigins ?? config.allowedOrigins));
 
   // Every route above handles its own typed failures and returns the
   // `{code, message}` envelope itself; this is only the backstop for a

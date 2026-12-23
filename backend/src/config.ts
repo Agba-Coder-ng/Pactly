@@ -86,6 +86,29 @@ function optionalList(name: string, fallback: string): string[] {
     .filter((item) => item.length > 0);
 }
 
+/** Vite's dev server, under both names a browser may use for it. */
+const LOCAL_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"];
+
+function isLocalOrigin(origin: string): boolean {
+  return ["localhost", "127.0.0.1", "[::1]"].includes(new URL(origin).hostname);
+}
+
+/** Origins of other sites that may call the API: the variable's own list, or
+ * the passkey origins when it is not set. Local origins count only while the
+ * passkey relying party is `localhost`. */
+function allowedOrigins(name: string, passkeyRpId: string, passkeyRpOrigins: string[]): string[] {
+  const origins = optionalList(name, passkeyRpOrigins.join(",")).map((value) => {
+    const url = URL.canParse(value) ? new URL(value) : undefined;
+    if (!url || !["http:", "https:"].includes(url.protocol) || url.href !== `${url.origin}/`) {
+      throw new ConfigError(`Environment variable ${name} must list origins such as https://app.example, got "${value}"`);
+    }
+    return url.origin;
+  });
+  return passkeyRpId === "localhost"
+    ? [...new Set([...origins, ...LOCAL_ORIGINS])]
+    : [...new Set(origins)].filter((origin) => !isLocalOrigin(origin));
+}
+
 /** An optional positive integer, falling back to `fallback` when absent or
  * empty -- for the rate-limit knobs, so an existing `.env` keeps booting. */
 function optionalPositiveInt(name: string, fallback: number): number {
@@ -177,6 +200,9 @@ export interface Config {
   /** Every origin a passkey ceremony may be completed from (scheme + host
    * + port) -- `http://localhost:5173` in dev; a comma list is allowed. */
   passkeyRpOrigins: string[];
+  /** Other sites that may call the API from a browser (`http/cors.ts`).
+   * The app's own origin does not need to be listed. */
+  allowedOrigins: string[];
   /** OpenZeppelin Channels relayer (Passkey Kit). Empty = fee-bump locally. */
   passkeyRelayerBaseUrl: string;
   passkeyRelayerApiKey: string;
@@ -193,6 +219,8 @@ export interface Config {
 }
 
 function loadConfig(): Config {
+  const passkeyRpId = optional("PACTLY_RP_ID", "localhost");
+  const passkeyRpOrigins = optionalList("PACTLY_RP_ORIGIN", "http://localhost:5173");
   return {
     backendPort: port("BACKEND_PORT"),
     stellarNetworkPassphrase: required("STELLAR_NETWORK_PASSPHRASE"),
@@ -209,8 +237,9 @@ function loadConfig(): Config {
     databasePath: databasePath("DATABASE_PATH"),
     custodialEncryptionKey: optional("PACTLY_CUSTODIAL_ENCRYPTION_KEY", ""),
     friendbotUrl: optional("FRIENDBOT_URL", "https://friendbot.stellar.org"),
-    passkeyRpId: optional("PACTLY_RP_ID", "localhost"),
-    passkeyRpOrigins: optionalList("PACTLY_RP_ORIGIN", "http://localhost:5173"),
+    passkeyRpId,
+    passkeyRpOrigins,
+    allowedOrigins: allowedOrigins("PACTLY_ALLOWED_ORIGINS", passkeyRpId, passkeyRpOrigins),
     passkeyRelayerBaseUrl: optional("PASSKEY_RELAYER_BASE_URL", ""),
     passkeyRelayerApiKey: optional("PASSKEY_RELAYER_API_KEY", ""),
     rateLimitWindowSeconds: optionalPositiveInt("PACTLY_RATE_LIMIT_WINDOW_SECONDS", 60),

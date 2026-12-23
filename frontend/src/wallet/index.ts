@@ -14,10 +14,10 @@ import { startAuthentication, type PublicKeyCredentialRequestOptionsJSON } from 
 import { Transaction } from "@stellar/stellar-sdk";
 
 import { ApiError, apiPost } from "../api/client";
+import { RPC_URL } from "./endpoints";
 
 const SESSION_STORAGE_KEY = "pactly.session";
 const NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
-const RPC_URL = "https://soroban-testnet.stellar.org";
 /** Canonical smart-wallet WASM (passkey-kit docs/deployments-2026-09-01.md). */
 const WALLET_WASM_HASH = "97ce047884106b1c6c3bb40b8973cc48db1c4dad95c9e20462bf2c701daa764e";
 
