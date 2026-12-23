@@ -427,3 +427,11 @@ As required by the hackathon, planning and delivery were run with BMAD Method sk
 | bmad-build | `.claude/skills/bmad-build/SKILL.md` |
 | bmad-correct-course | `.claude/skills/bmad-correct-course/SKILL.md` |
 | bmad-retrospective | `.claude/skills/bmad-retrospective/SKILL.md` |
+
+Passkey Kit sign-in uses `/auth/passkey-kit/session/options` followed by
+`/auth/passkey-kit/session/verify`. Configure `PACTLY_RP_ID` and
+`PACTLY_RP_ORIGIN` for the browser origin, and `PASSKEY_WALLET_WASM_HASH`
+when deploying a different approved wallet build. The API checks the Wasm
+and live signer against the configured network. Use the Node backend with
+persistent SQLite so every instance sees challenges consumed by other
+requests. The Vercel snapshot adapter returns 503 for these two routes.
