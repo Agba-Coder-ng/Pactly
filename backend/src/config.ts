@@ -208,6 +208,7 @@ export interface Config {
   trustlessWorkReconcileMinIntervalMs: number;
   /** Maximum `listEscrows` pages followed in one reconcile pass. */
   trustlessWorkListMaxPages: number;
+  pactlySessionIdleSeconds: number;
 }
 
 function loadConfig(): Config {
@@ -248,6 +249,7 @@ function loadConfig(): Config {
     trustlessWorkBreakerOpenMs: optionalPositiveInt("TRUSTLESS_WORK_BREAKER_OPEN_MS", 30_000),
     trustlessWorkReconcileMinIntervalMs: optionalPositiveInt("TRUSTLESS_WORK_RECONCILE_MIN_INTERVAL_MS", 15_000),
     trustlessWorkListMaxPages: optionalPositiveInt("TRUSTLESS_WORK_LIST_MAX_PAGES", 10),
+    pactlySessionIdleSeconds: optionalPositiveInt("PACTLY_SESSION_IDLE_SECONDS", 30 * 24 * 60 * 60),
   };
 }
 

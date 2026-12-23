@@ -8,6 +8,7 @@
  * and the payment tx hash once paid (the spec's own "Lists" row).
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Account, Keypair, rpc } from "@stellar/stellar-sdk";
@@ -24,7 +25,7 @@ const FAKE_USDC_DEPS = { resolveUsdcAsset: async () => FAKE_USDC };
 const getAccountStub = async (publicKey: string) => new Account(publicKey, "0");
 
 async function authHeader(walletAddress: string): Promise<Record<string, string>> {
-  const token = await issuePactlyJwt(walletAddress);
+  const token = await sessionJwt(walletAddress);
   return { authorization: `Bearer ${token}`, "content-type": "application/json" };
 }
 

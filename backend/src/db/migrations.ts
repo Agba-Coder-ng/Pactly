@@ -167,6 +167,19 @@ const STATEMENTS: readonly string[] = [
     expires_at INTEGER NOT NULL,
     used_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS pactly_sessions (
+    id TEXT PRIMARY KEY,
+    wallet_address TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    device TEXT NOT NULL,
+    renewal_hash TEXT NOT NULL UNIQUE,
+    revoked_at INTEGER
+  )`,
+  `CREATE TABLE IF NOT EXISTS rotated_renewals (
+    renewal_hash TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES pactly_sessions(id)
+  )`,
   `CREATE TABLE IF NOT EXISTS anchor_jwts (
     wallet_address TEXT PRIMARY KEY,
     jwt TEXT NOT NULL,
@@ -387,6 +400,8 @@ export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
   { name: "idx_webauthn_challenges_expires_at", sql: "ON webauthn_challenges(expires_at)" },
   // Admin audit log, newest first.
   { name: "idx_admin_decision_audit_decided_at", sql: "ON admin_decision_audit(decided_at DESC, id DESC)" },
+  // Issue #237: a wallet's sessions, for the device list.
+  { name: "idx_pactly_sessions_wallet", sql: "ON pactly_sessions(wallet_address)" },
   // Issue #281: one booking's audit trail, and entries by transaction.
   { name: "idx_audit_log_target", sql: "ON audit_log(target_type, target_id, seq)" },
   { name: "idx_audit_log_tx_hash", sql: "ON audit_log(tx_hash) WHERE tx_hash IS NOT NULL" },

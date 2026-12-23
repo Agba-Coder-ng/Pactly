@@ -15,6 +15,7 @@ import {
   isTrustlessWorkCircuitBlocking,
   markReconcileCompleted,
 } from "../escrow/trustless-work/circuit.js";
+import { purgeRotatedRenewals, revokeIdlePactlySessions } from "../auth/sessions.js";
 import { purgeExpiredIdempotencyResponses } from "../http/idempotency.js";
 import { expireHolds } from "../services/booking.js";
 
@@ -139,6 +140,8 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
   const holdExpiry = definition("hold-expiry", deps.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS, 30_000, (context) => {
     context.assertLease();
     expireHolds(db, Math.floor(Date.now() / 1000), log);
+    revokeIdlePactlySessions(db);
+    purgeRotatedRenewals(db);
     purgeExpiredIdempotencyResponses(db);
   });
 
