@@ -10,19 +10,25 @@
  * black-box startup test (`db.test.ts`) is unaffected: it still spawns the
  * real process and hits `/health` over the real port.
  */
+import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
+import { listJobStatus } from "./db/jobs.js";
+import { JOB_NAMES } from "./jobs/registry.js";
 import { cors } from "hono/cors";
 import type { Context, Next } from "hono";
+import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
+import { bodyLimit } from "hono/body-limit";
 
 import {
   beginMoneyAssertion,
   finishMoneyAssertion,
   requireFreshAssertion,
+  ASSERTION_HEADER,
+  verifyMoneyAssertionToken,
   PasskeyNotRegisteredError,
 } from "./auth/assertion.js";
 import {
   buildPactlyChallenge,
-  issuePactlyJwt,
   verifyPactlyChallenge,
   verifyPactlyJwt,
 } from "./auth/challenge.js";
@@ -46,17 +52,20 @@ import {
 import {
   PasskeyKitAccountError,
   PasskeyKitSubmitError,
-  sessionForPasskeyKitWallet,
   submitPasskeyKitXdr,
 } from "./auth/passkeyKit.js";
+import { createPactlySession, listPactlySessions, RenewalError, revokePactlySession, rotatePactlySession, touchPactlySession } from "./auth/sessions.js";
+import { classifySponsoredCall, SponsorPolicyError } from "./auth/sponsorPolicy.js";
+import { beginWalletLogin, finishWalletLogin, WalletLoginError, type WalletLoginDeps } from "./auth/walletLogin.js";
 import { AccountFundingError, InvalidXdrError, NoCustodialAccountError } from "./custodial/errors.js";
 import { ensureAccountReady, ensureAccountReadyInBackground, type EnsureAccountReadyDeps } from "./custodial/funding.js";
 import { signXdrForWallet } from "./custodial/keys.js";
+import { classifySigningRequest, SigningPolicyError } from "./custodial/signingPolicy.js";
 import { getUserByWalletAddress } from "./db/users.js";
 import { getProviderProfileById } from "./db/providerProfiles.js";
 import { getSlotById } from "./db/availabilitySlots.js";
 import { listAdminDecisionAudit } from "./db/adminDecisionAudit.js";
-import { getCategoryById, getCategoryBySlug, insertCategory, updateCategoryVisibility } from "./db/categories.js";
+import { getCategoryById, getCategoryBySlug, insertCategorySync, updateCategoryVisibilitySync } from "./db/categories.js";
 import { RateUnavailableError, getTryRate } from "./services/rate.js";
 import type { Db } from "./db/client.js";
 import {
@@ -157,6 +166,14 @@ import {
   rescheduleLockedBooking,
 } from "./services/availability.js";
 import { EscrowApiError, EscrowConfigError, EscrowRequestError } from "./escrow/trustless-work/errors.js";
+import { runWithRequestId } from "./audit/requestContext.js";
+import {
+  appendAuditEntrySync,
+  AUDIT_TRAIL_PAGE_SIZE,
+  auditedTransaction,
+  getAuditHead,
+  listAuditTrailForBooking,
+} from "./db/auditLog.js";
 import { defaultEscrowAdapter } from "./escrow/trustless-work/client.js";
 import { realListEscrows, runReconcilerOnce, type ReconcilerDeps } from "./escrow/trustless-work/reconciler.js";
 import { TransactionStatusUnavailableError } from "./escrow/transaction-status.js";
@@ -170,8 +187,9 @@ import {
   parseExportRange,
 } from "./services/bookingsExport.js";
 import { config } from "./config.js";
-import { applyRateLimits, type RateLimitSettings } from "./http/rateLimit.js";
-import { DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
+import { applyRateLimits, clientIp, defaultRateLimitStore, sponsorshipLimit, SPONSOR_PATH, type RateLimitSettings } from "./http/rateLimit.js";
+import { idempotencyMiddleware, type IdempotencyOptions } from "./http/idempotency.js";
+import { custodialSignatureAudit, DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
 import { listEscrowEventsForParties } from "./db/escrowEvents.js";
 
 import {
@@ -256,6 +274,8 @@ export interface Variables {
    * role-based authorization (admin/provider) is a later story's job, not
    * this one's -- see this story's own Design Notes. */
   walletAddress: string;
+  sessionId: string;
+  db: Db;
 }
 
 export type App = Hono<{ Variables: Variables }>;
@@ -276,11 +296,15 @@ export async function requirePactlyAuth(c: Context<{ Variables: Variables }>, ne
   }
   try {
     const result = await verifyPactlyJwt(token);
+    if (!touchPactlySession(c.get("db"), result.sessionId, result.walletAddress)) {
+      return c.json({ code: "unauthorized", message: "Sign in required." }, 401);
+    }
     c.set("walletAddress", result.walletAddress);
+    c.set("sessionId", result.sessionId);
   } catch (error) {
     if (error instanceof PactlyJwtError) {
       // Check if this was specifically an expired token
-      const cause = (error as Error).cause as Error | undefined;
+      const cause = (error as Error).cause as (Error & { code?: string }) | undefined;
       const isExpired = cause && (cause.name === "JWTExpired" || cause.code === "ERR_JWT_EXPIRED");
       
       if (isExpired) {
@@ -432,10 +456,17 @@ export interface CreateAppOptions {
    * `config` and share one process-wide store. A test passes its own
    * `store`/`now` so counts never leak between tests. */
   rateLimit?: Partial<RateLimitSettings>;
+  idempotency?: IdempotencyOptions;
+  /** Snapshot-based adapters cannot serialize a shared sponsorship budget. */
+  passkeySponsorAvailable?: boolean;
+  submitSponsoredWallet?: typeof submitPasskeyKitXdr;
+  walletLoginDeps?: WalletLoginDeps;
+  walletLoginAvailable?: boolean;
 }
 
 export function createApp(db: Db, options: CreateAppOptions = {}): App {
   const app: App = new Hono<{ Variables: Variables }>();
+  app.use("*", async (c, next) => { c.set("db", db); await next(); });
   const escrowAdapter = options.escrowAdapter ?? defaultEscrowAdapter;
   const buildBalancePaymentDeps = options.buildBalancePaymentDeps ?? {};
   const submitBalancePaymentDeps = options.submitBalancePaymentDeps ?? {};
@@ -452,6 +483,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     fetchImpl: options.cashOutDeps?.fetchImpl ?? localDepositDeps.fetchImpl,
   };
   const usdcTrustlineDeps = options.usdcTrustlineDeps ?? {};
+  const idempotency = idempotencyMiddleware(db, { retentionSeconds: config.idempotencyRetentionSeconds, ...options.idempotency });
 
   // Security headers middleware -- sets three API headers (AC1) and ensures
   // no wildcard CORS origin (AC3). Runs before every route.
@@ -490,11 +522,22 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   // Per-IP limits on discovery reads and booking routes (429 + Retry-After,
   // same `{code, message}` envelope). Registered before every route so it
   // runs ahead of `requirePactlyAuth`. `/health` is not covered.
-  applyRateLimits(app, {
+  const rateLimit: RateLimitSettings = {
     discovery: { max: config.rateLimitDiscoveryMax, windowSeconds: config.rateLimitWindowSeconds },
     booking: { max: config.rateLimitBookingMax, windowSeconds: config.rateLimitWindowSeconds },
+    sponsorDeployment: { max: config.rateLimitSponsorDeployMax, windowSeconds: config.rateLimitWindowSeconds },
+    sponsorWallet: { max: config.rateLimitSponsorWalletMax, windowSeconds: config.rateLimitWindowSeconds },
     trustProxy: config.trustProxy,
     ...options.rateLimit,
+  };
+  applyRateLimits(app, rateLimit);
+
+  // Always generated here: a caller-supplied id would end up in a log that can
+  // never be edited.
+  app.use("*", (c, next) => {
+    const requestId = randomUUID();
+    c.header("X-Request-Id", requestId);
+    return runWithRequestId(requestId, next);
   });
 
   app.get("/health", (c) => c.json({ status: "ok" }));
@@ -529,8 +572,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
     try {
       const { walletAddress } = await verifyPactlyChallenge(db, transaction);
-      const token = await issuePactlyJwt(walletAddress);
-      return c.json({ token, walletAddress });
+      return c.json(await createPactlySession(db, walletAddress, c.req.header("user-agent")));
     } catch (error) {
       if (error instanceof PactlyChallengeExpiredError) {
         return c.json({ code: "challenge_expired", message: error.message }, 401);
@@ -567,7 +609,8 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       return c.json({ code: "invalid_request", message: "registrationId and response are required." }, 400);
     }
     try {
-      const session = await finishPasskeyRegistration(db, { registrationId, response }, passkeyDeps);
+      const verified = await finishPasskeyRegistration(db, { registrationId, response }, passkeyDeps);
+      const session = await createPactlySession(db, verified.walletAddress, c.req.header("user-agent"));
       // Fund and open the trustline off the response path -- the user is
       // signed in either way, and `GET /me/account` retries lazily.
       ensureAccountReadyInBackground(db, session.walletAddress, accountReadyDeps);
@@ -596,8 +639,9 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       return c.json({ code: "invalid_request", message: "loginId and response are required." }, 400);
     }
     try {
-      const session = await finishPasskeyLogin(db, { loginId, response }, passkeyDeps);
-      return c.json(session);
+      const verified = await finishPasskeyLogin(db, { loginId, response }, passkeyDeps);
+      if ("overLimit" in verified) return c.json(verified, 429);
+      return c.json(await createPactlySession(db, verified.walletAddress, c.req.header("user-agent")));
     } catch (error) {
       if (error instanceof PasskeyUnknownError) {
         return c.json({ code: "PASSKEY_UNKNOWN", message: error.message }, 404);
@@ -611,16 +655,35 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
 
   // Stellar Passkey Kit: browser creates/connects a C… smart wallet; this
   // backend fee-sponsors the deploy and issues a JWT for the G… rail.
-  app.post("/auth/passkey-kit/submit", async (c) => {
+  app.get("/auth/passkey-kit/config", (c) => c.json({ walletWasmHash: config.passkeyWalletWasmHash }));
+
+  app.post(SPONSOR_PATH, bodyLimit({ maxSize: 65_536, onError: (c) =>
+    c.json({ code: "SPONSOR_INVALID_XDR", message: "The envelope is too large." }, 413),
+  }), async (c) => {
+    const auth = c.req.header("Authorization");
+    let wallet: string | undefined;
+    if (auth?.startsWith("Bearer ")) {
+      wallet = (await verifyPactlyJwt(auth.slice(7)).catch(() => undefined))?.walletAddress;
+    }
+    const retry = sponsorshipLimit(c, rateLimit, wallet);
+    if (retry !== undefined) {
+      c.header("Retry-After", String(retry));
+      return c.json({ code: "RATE_LIMITED", message: "Too many sponsorship requests. Try again shortly." }, 429);
+    }
+    if (auth && !wallet) return c.json({ code: "invalid_token", message: "Sign in again to sponsor this call." }, 401);
     const body = await c.req.json().catch(() => undefined);
     const xdr = typeof body?.xdr === "string" ? body.xdr : undefined;
-    if (!xdr) {
-      return c.json({ code: "invalid_request", message: "xdr is required." }, 400);
-    }
+    if (!xdr) return c.json({ code: "invalid_request", message: "xdr is required." }, 400);
     try {
-      const result = await submitPasskeyKitXdr(xdr);
-      return c.json(result);
+      const call = classifySponsoredCall(xdr, wallet, clientIp(c, rateLimit.trustProxy));
+      if (options.passkeySponsorAvailable === false) {
+        throw new SponsorPolicyError("SPONSOR_UNAVAILABLE", "Sponsorship is unavailable on this deployment.", 503);
+      }
+      return c.json(await (options.submitSponsoredWallet ?? submitPasskeyKitXdr)(db, call));
     } catch (error) {
+      if (error instanceof SponsorPolicyError) {
+        return c.json({ code: error.code, message: error.message }, error.status);
+      }
       if (error instanceof PasskeyKitSubmitError) {
         return c.json({ code: "PASSKEY_KIT_SUBMIT", message: error.message }, 502);
       }
@@ -628,37 +691,76 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
   });
 
-  app.post("/auth/passkey-kit/session", async (c) => {
-    const body = await c.req.json().catch(() => undefined);
-    const contractId = typeof body?.contractId === "string" ? body.contractId : undefined;
-    if (!contractId) {
-      return c.json({ code: "invalid_request", message: "contractId is required." }, 400);
+  app.on("POST", ["/auth/passkey-kit/session/options", "/auth/passkey-kit/session/verify"], bodyLimit({
+    maxSize: 16_384, onError: c => c.json({ code: "invalid_request", message: "Assertion is too large." }, 413),
+  }), async (c) => {
+    if (options.walletLoginAvailable === false) {
+      return c.json({ code: "WALLET_LOGIN_UNAVAILABLE", message: "Wallet login needs persistent storage." }, 503);
     }
-    // Issue #13: the browser's own Passkey Kit record is the only place the
-    // smart wallet's passkey public key exists, so it is recorded here, at
-    // session time, for the step-up assertion every money action requires.
-    const rawCredential: unknown = body?.credential;
-    const credential =
-      typeof rawCredential === "object" && rawCredential !== null &&
-      typeof (rawCredential as { id?: unknown }).id === "string" &&
-      typeof (rawCredential as { publicKey?: unknown }).publicKey === "string"
-        ? {
-            id: (rawCredential as { id: string }).id,
-            publicKey: (rawCredential as { publicKey: string }).publicKey,
-            transports: Array.isArray((rawCredential as { transports?: unknown }).transports)
-              ? ((rawCredential as { transports: unknown[] }).transports.filter((t): t is string => typeof t === "string"))
-              : undefined,
-          }
-        : undefined;
+    const body = await c.req.json().catch(() => null);
+    const contractId = typeof body?.contractId === "string" ? body.contractId : "";
+    const ip = clientIp(c, options.rateLimit?.trustProxy ?? config.trustProxy);
+    const store = options.rateLimit?.store ?? defaultRateLimitStore;
+    const now = (options.rateLimit?.now ?? Date.now)();
+    const window = store.hit(`wallet-login-request:${ip}`, 60_000, now);
+    if (window.count > 30) {
+      c.header("Retry-After", String(Math.max(1, Math.ceil((window.resetAtMs - now) / 1000))));
+      return c.json({ code: "RATE_LIMITED", message: "Wait before trying again." }, 429);
+    }
     try {
-      const session = await sessionForPasskeyKitWallet(db, contractId, credential);
-      return c.json(session, 201);
+      if (c.req.path.endsWith("/options")) {
+        return c.json(await beginWalletLogin(db, contractId,
+          typeof body?.credentialId === "string" ? body.credentialId : "", ip, options.walletLoginDeps ?? {}));
+      }
+      const loginId = typeof body?.loginId === "string" ? body.loginId : "";
+      const response: unknown = body?.response;
+      if (!loginId || !response || typeof response !== "object") {
+        return c.json({ code: "invalid_request", message: "A sign-in challenge and assertion are required." }, 400);
+      }
+      const verified = await finishWalletLogin(db, contractId, loginId, response as AuthenticationResponseJSON,
+        ip, options.walletLoginDeps ?? {});
+      return c.json({ ...await createPactlySession(db, verified.walletAddress, c.req.header("user-agent")), contractId: verified.contractId }, 201);
     } catch (error) {
       if (error instanceof PasskeyKitAccountError) {
         return c.json({ code: "PASSKEY_KIT_ACCOUNT", message: error.message }, 400);
       }
+      if (error instanceof WalletLoginError) {
+        if (error.retryAfter !== undefined) c.header("Retry-After", String(error.retryAfter));
+        return c.json({ code: "WALLET_LOGIN", message: error.message }, error.status);
+      }
       throw error;
     }
+  });
+
+  app.post("/auth/renew", async (c) => {
+    const ip = clientIp(c, options.rateLimit?.trustProxy ?? config.trustProxy);
+    const store = options.rateLimit?.store ?? defaultRateLimitStore;
+    const now = (options.rateLimit?.now ?? Date.now)();
+    const window = store.hit(`auth-renew:${ip}`, 60_000, now);
+    if (window.count > 30) {
+      c.header("Retry-After", String(Math.max(1, Math.ceil((window.resetAtMs - now) / 1000))));
+      return c.json({ code: "RATE_LIMITED", message: "Wait before trying again." }, 429);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    try {
+      return c.json(await rotatePactlySession(db, body?.renewalToken));
+    } catch (error) {
+      if (error instanceof RenewalError) return c.json({ code: "unauthorized", message: error.message }, 401);
+      throw error;
+    }
+  });
+
+  app.post("/auth/sign-out", requirePactlyAuth, (c) => {
+    revokePactlySession(db, c.get("sessionId"), c.get("walletAddress"));
+    return c.json({ ok: true });
+  });
+
+  app.get("/me/sessions", requirePactlyAuth, (c) =>
+    c.json({ sessions: listPactlySessions(db, c.get("walletAddress"), c.get("sessionId")) }));
+
+  app.delete("/me/sessions/:id", requirePactlyAuth, (c) => {
+    revokePactlySession(db, c.req.param("id") ?? "", c.get("walletAddress"));
+    return c.json({ ok: true });
   });
 
   // ---------------------------------------------------------------------
@@ -692,6 +794,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
       const result = await finishMoneyAssertion(
         db,
         c.get("walletAddress"),
+        c.get("sessionId"),
         { assertionId, response },
         passkeyDeps,
       );
@@ -738,16 +841,47 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * one place a user's secret is ever used, and only for the wallet the
    * JWT names (there is no wallet field in the body to substitute). */
   app.post("/me/sign", requirePactlyAuth, async (c) => {
+    const walletAddress = c.get("walletAddress");
+    const now = options.rateLimit?.now?.() ?? Date.now();
+    const limit = (options.rateLimit?.store ?? defaultRateLimitStore).hit(`custodial-sign:${walletAddress}`, 60_000, now);
+    if (limit.count > 30) {
+      c.header("Retry-After", String(Math.ceil((limit.resetAtMs - now) / 1_000)));
+      return c.json({ code: "SIGNING_RATE_LIMITED", message: "Too many signing requests. Try again shortly." }, 429);
+    }
     const body = await c.req.json().catch(() => undefined);
     const unsignedXdr = typeof body?.unsignedXdr === "string" ? body.unsignedXdr : undefined;
-    const passkeyContractId = typeof body?.passkeyContractId === "string" ? body.passkeyContractId : undefined;
-    if (!unsignedXdr) {
-      return c.json({ code: "invalid_request", message: "unsignedXdr is required." }, 400);
+    if (!unsignedXdr || unsignedXdr.length > 100_000) {
+      return c.json({ code: "invalid_request", message: "A valid unsignedXdr is required." }, 400);
+    }
+    if (body.passkeyContractId !== undefined && typeof body.passkeyContractId !== "string") {
+      return c.json({ code: "invalid_request", message: "Invalid passkey contract ID." }, 400);
+    }
+    const passkeyContractId = body.passkeyContractId as string | undefined;
+    if (!passkeyContractId && !(await getUserByWalletAddress(db, walletAddress))) {
+      return c.json({ code: "NO_CUSTODIAL_ACCOUNT", message: "No Pactly account holds this wallet." }, 404);
     }
     try {
-      const signedXdr = await signXdrForWallet(db, c.get("walletAddress"), unsignedXdr, { passkeyContractId });
+      const decision = await classifySigningRequest(
+        db, walletAddress, unsignedXdr, passkeyContractId, localDepositDeps.tomlFetch ?? localDepositDeps.fetchImpl,
+      );
+      if (decision.freshAssertion) {
+        const token = c.req.header(ASSERTION_HEADER);
+        if (!token) return c.json({ code: "ASSERTION_REQUIRED", message: "Confirm this action with your passkey." }, 403);
+        const assertion = await verifyMoneyAssertionToken(token).catch(() => null);
+        if (assertion?.walletAddress !== walletAddress) {
+          return c.json({ code: "ASSERTION_STALE", message: "Confirm again to continue." }, 403);
+        }
+      }
+      const signedXdr = await signXdrForWallet(db, walletAddress, unsignedXdr, { passkeyContractId });
+      await db.insert(custodialSignatureAudit).values({
+        id: randomUUID(), walletAddress, classification: decision.classification,
+        transactionHash: decision.hash, signedAt: Math.floor(Date.now() / 1000),
+      }).run();
       return c.json({ signedXdr });
     } catch (error) {
+      if (error instanceof SigningPolicyError) {
+        return c.json({ code: error.code, message: error.message }, 403);
+      }
       if (error instanceof NoCustodialAccountError) {
         return c.json({ code: "NO_CUSTODIAL_ACCOUNT", message: error.message }, 404);
       }
@@ -874,8 +1008,8 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     const authHeader = c.req.header("authorization");
     if (authHeader?.startsWith("Bearer ")) {
       try {
-        const { walletAddress } = await verifyPactlyJwt(authHeader.slice(7));
-        callerWalletAddress = walletAddress;
+        const { walletAddress, sessionId } = await verifyPactlyJwt(authHeader.slice(7));
+        if (touchPactlySession(db, sessionId, walletAddress)) callerWalletAddress = walletAddress;
       } catch {
         // Optional auth: malformed or invalid token is simply ignored
       }
@@ -1065,8 +1199,15 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         400,
       );
     }
+    const weekday: unknown = body?.weekday;
+    if (weekday !== undefined && !(typeof weekday === "number" && Number.isInteger(weekday) && weekday >= 0 && weekday <= 6)) {
+      return c.json(
+        { code: "INVALID_SLOTS", message: "weekday must be 0 (Sunday) through 6 (Saturday).", details: { weekday: "invalid" } },
+        400,
+      );
+    }
     try {
-      const profile = await updateProviderAvailability(db, c.get("walletAddress"), slots);
+      const profile = await updateProviderAvailability(db, c.get("walletAddress"), { slots, weekday });
       return c.json(profile);
     } catch (error) {
       if (error instanceof NotAProviderError) {
@@ -1090,10 +1231,12 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         title: text(body?.title),
         bio: text(body?.bio),
         languages: Array.isArray(body?.languages)
-          ? body.languages.filter((l): l is string => typeof l === "string")
+          ? body.languages.filter((l: unknown): l is string => typeof l === "string")
           : [],
         sessionLengthMinutes: int(body?.sessionLengthMinutes),
         location: text(body?.location),
+        ...(body?.noticeText !== undefined ? { noticeText: body.noticeText } : {}),
+        ...(body?.noticeEndDate !== undefined ? { noticeEndDate: body.noticeEndDate } : {}),
       });
       return c.json(profile);
     } catch (error) {
@@ -1436,7 +1579,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * its free-cancellation window, moves to another open slot of the same
    * shop. Only the slot and cancellation deadline change -- the escrow
    * contract id, amount and parties stay put, so there is no second escrow. */
-  app.post("/bookings/:id/reschedule", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/reschedule", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -1491,7 +1634,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
   });
 
-  app.post("/bookings/:id/lock", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/lock", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -1542,7 +1685,14 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
           {
             code: "SHORT_DEPOSIT",
             message: error.message,
-            details: { receivedAmount: error.receivedAmount, requiredAmount: error.requiredAmount, asset: error.asset },
+            details: {
+              receivedAmount: error.receivedAmount,
+              requiredAmount: error.requiredAmount,
+              asset: error.asset,
+              fiatAmount: error.fiatAmount,
+              fiatAsset: error.fiatAsset,
+              creditedAmount: error.creditedAmount,
+            },
           },
           409,
         );
@@ -1555,7 +1705,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
   });
 
-  app.post("/bookings/:id/fund", requirePactlyAuth, requireFreshAssertion, async (c) => {
+  app.post("/bookings/:id/fund", requirePactlyAuth, requireFreshAssertion, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -1613,7 +1763,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * enumerable). Submit is allowed after the hold expires (the spec's own
    * "Never" rule) -- role resolution only ever checks existence and
    * ownership, never the hold's own clock. */
-  app.post("/bookings/:id/submit", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/submit", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -2254,7 +2404,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
-  app.post("/me/provider/cash-out", requirePactlyAuth, async (c) => {
+  app.post("/me/provider/cash-out", requirePactlyAuth, idempotency, async (c) => {
     const body = await c.req.json().catch(() => undefined);
     const amount = typeof body?.amount === "string" ? body.amount.trim() : "";
     if (!amount) {
@@ -2269,7 +2419,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
-  app.post("/me/provider/cash-out/:id/submit", requirePactlyAuth, async (c) => {
+  app.post("/me/provider/cash-out/:id/submit", requirePactlyAuth, idempotency, async (c) => {
     const id = c.req.param("id");
     const body = await c.req.json().catch(() => undefined);
     const signedXdr = typeof body?.signedXdr === "string" ? body.signedXdr : "";
@@ -2384,7 +2534,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
-  app.post("/bookings/:id/release", requirePactlyAuth, requireFreshAssertion, async (c) => {
+  app.post("/bookings/:id/release", requirePactlyAuth, requireFreshAssertion, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -2419,7 +2569,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
    * whitelist (Story 3.6 review round), so an unknown reason *or* one that
    * belongs to the other role never reaches the adapter, both surfacing as
    * the identical `400 INVALID_REASON`. */
-  app.post("/bookings/:id/dispute", requirePactlyAuth, requireFreshAssertion, async (c) => {
+  app.post("/bookings/:id/dispute", requirePactlyAuth, requireFreshAssertion, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -2483,6 +2633,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     requirePactlyAuth,
     requireAdmin,
     requireFreshAssertion,
+    idempotency,
     async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
@@ -2553,6 +2704,53 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     return c.json({ audit: rows });
   });
 
+  /** The newest link of the audit chain. Noting it down somewhere outside this
+   * database is what later reveals a log that was cut short or replaced
+   * (`npm run -w backend audit:verify -- --expect <seq>:<hash>`). */
+  app.get("/admin/audit/head", requirePactlyAuth, requireAdmin, async (c) => {
+    return c.json({ head: (await getAuditHead(db)) ?? null });
+  });
+
+  /** One booking's full audit trail, oldest first. A cancelled hold's booking
+   * row is gone, but its entries are not, so an unknown id is an empty list. */
+  app.get("/admin/bookings/:id/audit", requirePactlyAuth, requireAdmin, async (c) => {
+    const { rows, nextAfter } = await auditTrailPage(c, c.req.param("id") ?? "");
+    return c.json({ entries: rows.map((row) => ({ ...row, detail: JSON.parse(row.detail) as unknown })), nextAfter });
+  });
+
+  /** What a party may see of the same trail: what happened and when, by which
+   * side, and the public transaction. Never a wallet, a request id or a
+   * detail. */
+  app.get("/bookings/:id/audit", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id") ?? "";
+    try {
+      await getBookingForClientOrProvider(db, bookingId, c.get("walletAddress"));
+    } catch (error) {
+      if (error instanceof BookingNotFoundError) {
+        return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
+      }
+      throw error;
+    }
+    const { rows, nextAfter } = await auditTrailPage(c, bookingId);
+    return c.json({
+      entries: rows.map(({ action, role, txHash, createdAt }) => ({ action, role, txHash, createdAt })),
+      nextAfter,
+    });
+  });
+
+  async function auditTrailPage(c: Context, bookingId: string) {
+    const after = Number(c.req.query("after") ?? "0");
+    const rows = await listAuditTrailForBooking(db, bookingId, Number.isSafeInteger(after) && after > 0 ? after : 0);
+    return { rows, nextAfter: rows.length === AUDIT_TRAIL_PAGE_SIZE ? rows.at(-1)!.seq : null };
+  }
+
+  // Issue #264: every background job's lease and history -- registered
+  // jobs that have never run are listed too, and rows left by a job since
+  // removed from the code are flagged `registered: false`.
+  app.get("/admin/jobs", requirePactlyAuth, requireAdmin, (c) => {
+    return c.json({ jobs: listJobStatus(db, JOB_NAMES) });
+  });
+
   app.post("/admin/applications/:id/decide", requirePactlyAuth, requireAdmin, async (c) => {
     const id = c.req.param("id");
     if (!id) {
@@ -2610,7 +2808,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "note is required (use an empty string or null to clear it)." }, 400);
     }
     try {
-      const application = await setApplicationAdminNote(db, id, (body as { note: unknown }).note);
+      const application = await setApplicationAdminNote(db, id, (body as { note: unknown }).note, c.get("walletAddress"));
       return c.json({ application });
     } catch (error) {
       if (error instanceof ProviderApplicationNotFoundError) {
@@ -2629,9 +2827,8 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
   // ---------------------------------------------------------------------
   // Admin suspension: an approved shop can be taken out of discovery with
   // a reason and put back again. A pending application cannot be suspended
-  // (it is rejected instead); existing bookings are never touched. There is
-  // no audit log in this codebase, so nothing beyond the profile row itself
-  // is written here.
+  // (it is rejected instead); existing bookings are never touched. The
+  // audit chain records who did it and when; the reason stays on the profile.
   // ---------------------------------------------------------------------
 
   app.post("/admin/providers/:id/suspend", requirePactlyAuth, requireAdmin, async (c) => {
@@ -2641,7 +2838,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     const body = await c.req.json().catch(() => undefined);
     try {
-      const profile = await suspendProviderProfile(db, id, typeof body?.reason === "string" ? body.reason : "");
+      const profile = await suspendProviderProfile(db, id, typeof body?.reason === "string" ? body.reason : "", c.get("walletAddress"));
       return c.json({ profile });
     } catch (error) {
       if (error instanceof ProviderNotFoundError) {
@@ -2663,7 +2860,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "provider id is required." }, 400);
     }
     try {
-      const profile = await unsuspendProviderProfile(db, id);
+      const profile = await unsuspendProviderProfile(db, id, c.get("walletAddress"));
       return c.json({ profile });
     } catch (error) {
       if (error instanceof ProviderNotFoundError) {
@@ -2698,7 +2895,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     };
   }
 
-  app.post("/bookings/:id/balance/pay", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/balance/pay", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -2724,7 +2921,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
-  app.post("/bookings/:id/balance/submit", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/balance/submit", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -2891,9 +3088,16 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "DUPLICATE_SLUG", message: "A category with this slug already exists." }, 409);
     }
     
-    const { randomUUID } = await import("node:crypto");
     const id = randomUUID();
-    await insertCategory(db, { id, name, slug });
+    auditedTransaction(db, (tx) => {
+      insertCategorySync(tx, { id, name, slug });
+      appendAuditEntrySync(tx, {
+        actorWallet: c.get("walletAddress"),
+        role: "admin",
+        action: "admin.create-category",
+        target: { type: "category", id },
+      });
+    });
     // Return the category we just created
     return c.json({ category: { id, name, slug, visible: true, parentCategoryId: null } }, 201);
   });
@@ -2915,7 +3119,15 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "CATEGORY_NOT_FOUND", message: "No category was found with that id." }, 404);
     }
     
-    await updateCategoryVisibility(db, id, visible);
+    auditedTransaction(db, (tx) => {
+      updateCategoryVisibilitySync(tx, id, visible);
+      appendAuditEntrySync(tx, {
+        actorWallet: c.get("walletAddress"),
+        role: "admin",
+        action: visible ? "admin.show-category" : "admin.hide-category",
+        target: { type: "category", id },
+      });
+    });
     const updated = await getCategoryById(db, id);
     return c.json({ category: updated });
   });

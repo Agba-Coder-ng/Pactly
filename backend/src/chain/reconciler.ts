@@ -24,7 +24,7 @@ export interface OnChainNativeBooking {
   token: string;
   amount: string;
   cancelDeadline: number;
-  state: "Locked" | "Released" | "Refunded";
+  state: "Locked" | "Released" | "Refunded" | "Disputed";
 }
 
 export type NativeReadStatus = "found" | "missing" | "archived" | "failed";
@@ -62,16 +62,33 @@ function defaultLog(message: string): void {
 }
 
 function eventTypeForState(state: OnChainNativeBooking["state"]): EventName {
-  if (state === "Locked") return "locked";
-  if (state === "Released") return "released";
-  return "refunded";
+  switch (state) {
+    case "Locked":
+      return "locked";
+    case "Released":
+      return "released";
+    case "Refunded":
+      return "refunded";
+    case "Disputed":
+      return "dispute_opened";
+  }
 }
 
 function escrowStateForChain(state: OnChainNativeBooking["state"]): EscrowState {
-  if (state === "Locked") return "locked";
-  if (state === "Released") return "released";
-  return "refunded";
+  switch (state) {
+    case "Locked":
+      return "locked";
+    case "Released":
+      return "released";
+    case "Refunded":
+      return "refunded";
+    case "Disputed":
+      return "disputed";
+  }
 }
+
+/** The contract's `get_bookings` refuses a larger batch (`MAX_GET_BOOKINGS`). */
+const MAX_GET_BOOKINGS = 20;
 
 function fieldMismatch(
   candidate: ReconcilableBooking,
@@ -105,7 +122,7 @@ async function candidatesFor(deps: NativeReconcilerDeps): Promise<ReconcilableBo
 
 export async function runNativeReconcilerOnce(deps: NativeReconcilerDeps): Promise<NativeReconcilerResult> {
   const log = deps.log ?? defaultLog;
-  const batchSize = deps.batchSize ?? 50;
+  const batchSize = Math.min(deps.batchSize ?? MAX_GET_BOOKINGS, MAX_GET_BOOKINGS);
   const now = deps.now ?? Math.floor(Date.now() / 1000);
   const result: NativeReconcilerResult = { applied: 0, unchanged: 0, anomalies: 0, failed: 0 };
   const candidates = await candidatesFor(deps);
