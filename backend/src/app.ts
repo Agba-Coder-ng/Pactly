@@ -180,6 +180,7 @@ import {
 } from "./services/bookingsExport.js";
 import { config } from "./config.js";
 import { applyRateLimits, clientIp, defaultRateLimitStore, sponsorshipLimit, SPONSOR_PATH, type RateLimitSettings } from "./http/rateLimit.js";
+import { idempotencyMiddleware, type IdempotencyOptions } from "./http/idempotency.js";
 import { custodialSignatureAudit, DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
 import { listEscrowEventsForParties } from "./db/escrowEvents.js";
 
@@ -436,6 +437,7 @@ export interface CreateAppOptions {
    * `config` and share one process-wide store. A test passes its own
    * `store`/`now` so counts never leak between tests. */
   rateLimit?: Partial<RateLimitSettings>;
+  idempotency?: IdempotencyOptions;
   /** Snapshot-based adapters cannot serialize a shared sponsorship budget. */
   passkeySponsorAvailable?: boolean;
   submitSponsoredWallet?: typeof submitPasskeyKitXdr;
@@ -461,6 +463,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     fetchImpl: options.cashOutDeps?.fetchImpl ?? localDepositDeps.fetchImpl,
   };
   const usdcTrustlineDeps = options.usdcTrustlineDeps ?? {};
+  const idempotency = idempotencyMiddleware(db, { retentionSeconds: config.idempotencyRetentionSeconds, ...options.idempotency });
 
   // Security headers middleware -- sets three API headers (AC1) and ensures
   // no wildcard CORS origin (AC3). Runs before every route.
@@ -1515,7 +1518,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * its free-cancellation window, moves to another open slot of the same
    * shop. Only the slot and cancellation deadline change -- the escrow
    * contract id, amount and parties stay put, so there is no second escrow. */
-  app.post("/bookings/:id/reschedule", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/reschedule", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -1570,7 +1573,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
   });
 
-  app.post("/bookings/:id/lock", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/lock", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -1634,7 +1637,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
   });
 
-  app.post("/bookings/:id/fund", requirePactlyAuth, requireFreshAssertion, async (c) => {
+  app.post("/bookings/:id/fund", requirePactlyAuth, requireFreshAssertion, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -1692,7 +1695,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * enumerable). Submit is allowed after the hold expires (the spec's own
    * "Never" rule) -- role resolution only ever checks existence and
    * ownership, never the hold's own clock. */
-  app.post("/bookings/:id/submit", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/submit", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -2320,7 +2323,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
-  app.post("/me/provider/cash-out", requirePactlyAuth, async (c) => {
+  app.post("/me/provider/cash-out", requirePactlyAuth, idempotency, async (c) => {
     const body = await c.req.json().catch(() => undefined);
     const amount = typeof body?.amount === "string" ? body.amount.trim() : "";
     if (!amount) {
@@ -2335,7 +2338,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
-  app.post("/me/provider/cash-out/:id/submit", requirePactlyAuth, async (c) => {
+  app.post("/me/provider/cash-out/:id/submit", requirePactlyAuth, idempotency, async (c) => {
     const id = c.req.param("id");
     const body = await c.req.json().catch(() => undefined);
     const signedXdr = typeof body?.signedXdr === "string" ? body.signedXdr : "";
@@ -2450,7 +2453,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
-  app.post("/bookings/:id/release", requirePactlyAuth, requireFreshAssertion, async (c) => {
+  app.post("/bookings/:id/release", requirePactlyAuth, requireFreshAssertion, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -2485,7 +2488,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
    * whitelist (Story 3.6 review round), so an unknown reason *or* one that
    * belongs to the other role never reaches the adapter, both surfacing as
    * the identical `400 INVALID_REASON`. */
-  app.post("/bookings/:id/dispute", requirePactlyAuth, requireFreshAssertion, async (c) => {
+  app.post("/bookings/:id/dispute", requirePactlyAuth, requireFreshAssertion, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -2549,6 +2552,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     requirePactlyAuth,
     requireAdmin,
     requireFreshAssertion,
+    idempotency,
     async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
@@ -2771,7 +2775,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     };
   }
 
-  app.post("/bookings/:id/balance/pay", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/balance/pay", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -2797,7 +2801,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
-  app.post("/bookings/:id/balance/submit", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/balance/submit", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);

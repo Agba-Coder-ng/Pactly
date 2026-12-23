@@ -189,6 +189,7 @@ export interface Config {
    * public browse/search/profile reads; booking covers `/bookings/...` and
    * `/me/bookings`, with a higher default because a booking page polls. */
   rateLimitWindowSeconds: number;
+  idempotencyRetentionSeconds: number;
   rateLimitDiscoveryMax: number;
   rateLimitBookingMax: number;
   /** Take the client IP from `X-Forwarded-For`. Defaults on under Vercel
@@ -225,6 +226,7 @@ function loadConfig(): Config {
     rateLimitSponsorDeployMax: optionalPositiveInt("PACTLY_RATE_LIMIT_SPONSOR_IP_MAX", 6),
     rateLimitSponsorWalletMax: optionalPositiveInt("PACTLY_RATE_LIMIT_SPONSOR_WALLET_MAX", 12),
     rateLimitWindowSeconds: optionalPositiveInt("PACTLY_RATE_LIMIT_WINDOW_SECONDS", 60),
+    idempotencyRetentionSeconds: optionalPositiveInt("PACTLY_IDEMPOTENCY_RETENTION_SECONDS", 86400),
     rateLimitDiscoveryMax: optionalPositiveInt("PACTLY_RATE_LIMIT_DISCOVERY_MAX", 120),
     rateLimitBookingMax: optionalPositiveInt("PACTLY_RATE_LIMIT_BOOKING_MAX", 300),
     trustProxy: optionalBoolean("PACTLY_TRUST_PROXY", process.env.VERCEL === "1"),
