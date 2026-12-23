@@ -14,7 +14,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
     "seed:demo": "tsx src/seed/demo.ts",
-    "demo:reset": "tsx src/seed/reset.ts"
+    "demo:reset": "tsx src/seed/reset.ts",
+    "bench:queries": "tsx scripts/bench-queries.ts"
   },
   "dependencies": {
     "@hono/node-server": "2.1.1",
