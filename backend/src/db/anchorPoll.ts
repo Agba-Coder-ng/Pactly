@@ -1,13 +1,12 @@
 /**
  * Persistence for the runner's anchor poll: which transfers are still open,
- * the once-only status transitions, the re-auth mark, and the minimum job
- * lease that keeps two instances off the same pass.
+ * the once-only status transitions, and the re-auth mark.
  */
 import { randomBytes } from "node:crypto";
-import { and, eq, isNotNull, isNull, lt, notInArray, or } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, notInArray, or } from "drizzle-orm";
 
 import type { Db } from "./client.js";
-import { anchorStatusTransitions, bookings, cashOuts, jobLeases, type HoldReleaseReason } from "./schema.js";
+import { anchorStatusTransitions, bookings, cashOuts, type HoldReleaseReason } from "./schema.js";
 import type { BookingRow } from "./bookings.js";
 import type { CashOutRow } from "./cashOuts.js";
 
@@ -94,27 +93,4 @@ export async function releaseHoldWithReason(
       ),
     );
   return result.changes > 0;
-}
-
-export async function acquireJobLease(
-  db: Db,
-  name: string,
-  owner: string,
-  nowMs: number,
-  ttlMs: number,
-): Promise<boolean> {
-  const expiresAt = nowMs + ttlMs;
-  db.insert(jobLeases)
-    .values({ name, owner, expiresAt })
-    .onConflictDoNothing()
-    .run();
-  const taken = await db
-    .update(jobLeases)
-    .set({ owner, expiresAt })
-    .where(and(eq(jobLeases.name, name), or(eq(jobLeases.owner, owner), lt(jobLeases.expiresAt, nowMs))));
-  return taken.changes > 0;
-}
-
-export async function releaseJobLease(db: Db, name: string, owner: string): Promise<void> {
-  await db.delete(jobLeases).where(and(eq(jobLeases.name, name), eq(jobLeases.owner, owner)));
 }

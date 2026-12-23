@@ -2,20 +2,15 @@
  * Issue #252: the runner polls open anchor deposits and cash-outs. Browser
  * GET routes read the stored row and do not call the anchor.
  *
- * Issue #264's job lease is not on main. This pass takes a single database
- * lease named `anchor-poll` so two instances do not poll the same transfer.
+ * Overlap is prevented by the `anchor-poll` job lease in `jobs/registry.ts`.
  */
-import { randomBytes } from "node:crypto";
-
 import { fetchSep6Transaction, type Sep6Transaction } from "../anchor/sep6-deposit.js";
 import type { AnchorFetchLike } from "../anchor/http.js";
 import {
-  acquireJobLease,
   listOpenAnchorDeposits,
   listOpenCashOuts,
   recordAnchorStatusTransition,
   releaseHoldWithReason,
-  releaseJobLease,
   setCashOutNeedsReauth,
   setDepositNeedsReauth,
 } from "../db/anchorPoll.js";
@@ -30,14 +25,12 @@ import { HOLD_DURATION_SECONDS } from "./booking.js";
 
 export const ANCHOR_POLL_CALL_CAP = 8;
 export const MAX_HOLD_EXTENSION_SECONDS = 60 * 60;
-const LEASE_TTL_MS = 30_000;
 const FINAL_DEPOSIT = new Set(["completed", "error", "expired", "refunded", "no_market", "too_small", "too_large"]);
 
 export interface AnchorPollDeps {
   fetchImpl?: AnchorFetchLike;
   now?: () => number;
   callCap?: number;
-  owner?: string;
 }
 
 function pollIntervalSeconds(ageSeconds: number): number {
@@ -170,58 +163,50 @@ async function applyCashOutStatus(db: Db, row: CashOutRow, anchorStatus: string,
   await setCashOutNeedsReauth(db, row.id, false);
 }
 
-export async function pollAnchorTransfersOnce(db: Db, deps: AnchorPollDeps = {}): Promise<{ calls: number; skipped: boolean }> {
+export async function pollAnchorTransfersOnce(db: Db, deps: AnchorPollDeps = {}): Promise<{ calls: number }> {
   const nowMs = deps.now?.() ?? Date.now();
-  const owner = deps.owner ?? randomBytes(8).toString("hex");
-  const leased = await acquireJobLease(db, "anchor-poll", owner, nowMs, LEASE_TTL_MS);
-  if (!leased) return { calls: 0, skipped: true };
-
   let calls = 0;
   const cap = deps.callCap ?? ANCHOR_POLL_CALL_CAP;
-  try {
-    const deposits = await listOpenAnchorDeposits(db);
-    for (const booking of deposits) {
-      if (calls >= cap) break;
-      if (!due(booking.anchorDepositUpdatedAt, booking.createdAt, nowMs)) continue;
-      const token = await getFreshAnchorJwt(db, booking.clientWalletAddress, { now: () => nowMs });
-      if (!token) {
-        await setDepositNeedsReauth(db, booking.id, true);
-        await extendPendingHold(db, booking, Math.floor(nowMs / 1000));
-        continue;
-      }
-      calls += 1;
-      try {
-        const tx = await fetchSep6Transaction(booking.anchorDepositId as string, token, { fetchImpl: deps.fetchImpl });
-        await applyDepositStatus(db, booking, tx.status, nowMs, tx);
-      } catch {
-        // Anchor unreachable: keep the last stored status. While the
-        // transfer is still open and the extension cap has not been
-        // reached, keep the slot held so a short outage does not resell it.
-        await extendPendingHold(db, booking, Math.floor(nowMs / 1000));
-      }
+  const deposits = await listOpenAnchorDeposits(db);
+  for (const booking of deposits) {
+    if (calls >= cap) break;
+    if (!due(booking.anchorDepositUpdatedAt, booking.createdAt, nowMs)) continue;
+    const token = await getFreshAnchorJwt(db, booking.clientWalletAddress, { now: () => nowMs });
+    if (!token) {
+      await setDepositNeedsReauth(db, booking.id, true);
+      await extendPendingHold(db, booking, Math.floor(nowMs / 1000));
+      continue;
     }
-
-    const cashOuts = await listOpenCashOuts(db);
-    for (const row of cashOuts) {
-      if (calls >= cap) break;
-      if (!due(row.updatedAt, row.createdAt * 1000, nowMs)) continue;
-      const token = await getFreshAnchorJwt(db, row.providerWalletAddress, { now: () => nowMs });
-      if (!token) {
-        await setCashOutNeedsReauth(db, row.id, true);
-        continue;
-      }
-      calls += 1;
-      try {
-        const tx = await fetchSep6Transaction(row.anchorTransactionId, token, { fetchImpl: deps.fetchImpl });
-        await applyCashOutStatus(db, row, tx.status, Math.floor(nowMs / 1000), tx.message);
-      } catch {
-        // Leave the last stored cash-out status in place.
-      }
+    calls += 1;
+    try {
+      const tx = await fetchSep6Transaction(booking.anchorDepositId as string, token, { fetchImpl: deps.fetchImpl });
+      await applyDepositStatus(db, booking, tx.status, nowMs, tx);
+    } catch {
+      // Anchor unreachable: keep the last stored status. While the
+      // transfer is still open and the extension cap has not been
+      // reached, keep the slot held so a short outage does not resell it.
+      await extendPendingHold(db, booking, Math.floor(nowMs / 1000));
     }
-  } finally {
-    await releaseJobLease(db, "anchor-poll", owner);
   }
-  return { calls, skipped: false };
+
+  const cashOuts = await listOpenCashOuts(db);
+  for (const row of cashOuts) {
+    if (calls >= cap) break;
+    if (!due(row.updatedAt, row.createdAt * 1000, nowMs)) continue;
+    const token = await getFreshAnchorJwt(db, row.providerWalletAddress, { now: () => nowMs });
+    if (!token) {
+      await setCashOutNeedsReauth(db, row.id, true);
+      continue;
+    }
+    calls += 1;
+    try {
+      const tx = await fetchSep6Transaction(row.anchorTransactionId, token, { fetchImpl: deps.fetchImpl });
+      await applyCashOutStatus(db, row, tx.status, Math.floor(nowMs / 1000), tx.message);
+    } catch {
+      // Leave the last stored cash-out status in place.
+    }
+  }
+  return { calls };
 }
 
 export async function refreshDepositFromAnchor(

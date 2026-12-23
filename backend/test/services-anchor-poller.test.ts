@@ -388,18 +388,58 @@ test("one pass stops at the anchor call cap", async () => {
   }
 });
 
-test("a second poller skips while the lease is held", async () => {
+test("the runner polls an open anchor deposit", async () => {
   resetSep38CacheForTests();
   resetUsdcAssetCacheForTests();
   const result = openTestDatabase();
   try {
-    const { acquireJobLease } = await import("../src/db/anchorPoll.js");
+    const { runRunnerTicksOnce } = await import("../src/runner.js");
+    const client = Keypair.random().publicKey();
+    const state = { txStatus: "pending_anchor", calls: 0 };
+    const fetchImpl = router(state);
+    await openDeposit(result, client, fetchImpl);
+    await runRunnerTicksOnce(result.db, {
+      log: () => undefined,
+      now: () => Date.now() + 20_000,
+      anchorFetch: fetchImpl,
+      reconcilerConfigComplete: () => false,
+    });
+    assert.equal(state.calls, 1);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a second runner skips the anchor poll while the job lease is held", async () => {
+  resetSep38CacheForTests();
+  resetUsdcAssetCacheForTests();
+  const result = openTestDatabase();
+  try {
+    const { tryAcquireJobLease } = await import("../src/db/jobs.js");
+    const { runRunnerTicksOnce } = await import("../src/runner.js");
     const nowMs = Date.now();
-    assert.equal(await acquireJobLease(result.db, "anchor-poll", "holder", nowMs, 30_000), true);
-    const state = { txStatus: "completed", calls: 0 };
-    const outcome = await pollAnchorTransfersOnce(result.db, { fetchImpl: router(state), now: () => nowMs, owner: "other" });
-    assert.equal(outcome.skipped, true);
-    assert.equal(state.calls, 0);
+    assert.equal(
+      tryAcquireJobLease(result.db, {
+        name: "anchor-poll",
+        owner: "holder",
+        now: nowMs,
+        leaseMs: 30_000,
+        skewToleranceMs: 0,
+        ignoreSchedule: true,
+      }),
+      true,
+    );
+    const client = Keypair.random().publicKey();
+    const state = { txStatus: "pending_anchor", calls: 0 };
+    await openDeposit(result, client, router(state));
+    const before = state.calls;
+    await runRunnerTicksOnce(result.db, {
+      log: () => undefined,
+      now: () => nowMs + 20_000,
+      anchorFetch: router(state),
+      reconcilerConfigComplete: () => false,
+    });
+    assert.equal(state.calls, before, "a held anchor-poll lease must stop a second pass");
   } finally {
     closeDatabase(result);
   }
