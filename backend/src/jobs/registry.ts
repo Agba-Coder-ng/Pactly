@@ -205,7 +205,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
     async (context) => {
       if (!deps.nativeContractId || !deps.runNativeReconciler) {
         if (!warnedNativeSkipped) {
-          log("[runner] native reconciler tick skipped: ESCROW_CONTRACT_ID is empty");
+          log("[runner] native reconciler tick skipped: ESCROW_PROVIDER is not native or ESCROW_CONTRACT_ID is empty");
           warnedNativeSkipped = true;
         }
         return;

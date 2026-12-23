@@ -230,7 +230,8 @@ function resolveRegistryJobs(db: Db, options: StartRunnerOptions, log: (message:
       ...(options.skipReconcile !== undefined ? { skipReconcile: options.skipReconcile } : {}),
       ...(options.eventWorkerIntervalMs !== undefined ? { eventWorkerIntervalMs: options.eventWorkerIntervalMs } : {}),
       ...(options.nativeReconcilerIntervalMs !== undefined ? { nativeReconcilerIntervalMs: options.nativeReconcilerIntervalMs } : {}),
-      nativeContractId: config.escrowContractId,
+      // Only the native adapter has a Pactly contract to read.
+      nativeContractId: config.escrowProvider === "native" ? config.escrowContractId : "",
       runEventWorker: options.runEventWorker ?? (() => runLiveEventWorker(db, log)),
       runNativeReconciler: options.runNativeReconciler ?? (() => runLiveNativeReconciler(db, log)),
     })
