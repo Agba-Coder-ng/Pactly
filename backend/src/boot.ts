@@ -6,14 +6,18 @@
  */
 import { createApp, type App } from "./app.js";
 import { config } from "./config.js";
-import { openDatabase, type Db } from "./db/client.js";
+import { closeDatabase, openDatabase, type Db } from "./db/client.js";
 import { listCategories } from "./db/categories.js";
 import { seedDemoData } from "./seed/demoData.js";
-import { startRunner } from "./runner.js";
+import { startRunner, type RunnerHandle } from "./runner.js";
+import { createShutdown, type Shutdown } from "./shutdown.js";
 
 export interface BootedServer {
   db: Db;
   app: App;
+  runner: RunnerHandle;
+  /** Stops everything in order, once (see `shutdown.ts`). */
+  shutdown: Shutdown;
 }
 
 let booting: Promise<BootedServer> | undefined;
@@ -29,10 +33,20 @@ async function seedIfEmpty(db: Db): Promise<void> {
 export function boot(): Promise<BootedServer> {
   if (!booting) {
     booting = (async () => {
-      const { db } = openDatabase(config.databasePath);
+      const database = openDatabase(config.databasePath);
+      const { db } = database;
       await seedIfEmpty(db);
-      startRunner(db);
-      return { db, app: createApp(db) };
+      let shuttingDown = false;
+      const app = createApp(db, { isShuttingDown: () => shuttingDown });
+      const runner = startRunner(db);
+      const shutdown = createShutdown({
+        runner,
+        refuseRequests: () => {
+          shuttingDown = true;
+        },
+        closeDatabase: () => closeDatabase(database),
+      });
+      return { db, app, runner, shutdown };
     })();
   }
   return booting as Promise<BootedServer>;

@@ -22,7 +22,19 @@ export class LeaseLostError extends Error {
   }
 }
 
+/** Thrown by {@link JobContext.assertNotStopping} when the process is
+ * shutting down. Not a failure: the run ends early and is due again. */
+export class RunnerStoppingError extends Error {
+  constructor(jobName: string) {
+    super(`job "${jobName}" stopped early: the runner is shutting down`);
+    this.name = "RunnerStoppingError";
+  }
+}
+
 export interface JobContext {
+  /** Throws {@link RunnerStoppingError} once the runner is stopping. Call
+   * it between batches, never between a write and its bookkeeping. */
+  assertNotStopping(): void;
   /** Throws {@link LeaseLostError} if the lease was lost (taken over after
    * expiry, or this run timed out). Call it right before writing. */
   assertLease(): void;
@@ -100,6 +112,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
       // writes anything, so checking the lease after each read stops a
       // run that lost its lease before its first write.
       listEscrows: async (params) => {
+        context.assertNotStopping();
         const page = await deps.listEscrows(params);
         context.assertLease();
         return page;
@@ -116,6 +129,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
   });
 
   const holdExpiry = definition("hold-expiry", deps.holdExpiryIntervalMs ?? HOLD_EXPIRY_INTERVAL_MS, 30_000, (context) => {
+    context.assertNotStopping();
     context.assertLease();
     expireHolds(db, Math.floor(Date.now() / 1000), log);
   });
