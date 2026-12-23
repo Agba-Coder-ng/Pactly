@@ -169,9 +169,8 @@ export interface SeedBookingOptions {
   balanceState?: BalanceState;
   cancelDeadline?: number;
   slotStartsAt?: number;
-  /** The anchor transfer recorded for the booking: an amount in smallest
-   * units, `"none"` for no transfer at all, or omitted for one that covers
-   * the deposit exactly. */
+  /** `"none"` skips the completed anchor snapshot. A string is stored as
+   * `amount_in`. Omitted, the helper records a completed transfer. */
   anchorDeposit?: string;
 }
 
@@ -231,6 +230,10 @@ export async function seedBooking(result: OpenDatabaseResult, options: SeedBooki
 export const USDC_READY_WALLET_DEPS: UsdcTrustlineDeps = {
   resolveUsdcAsset: async () => FAKE_USDC,
   hasTrustline: async () => true,
+  // A funded wallet: the lock path reads the balance with the trustline.
+  loadAccount: async () => ({
+    balances: [{ asset_type: "credit_alphanum4", asset_code: FAKE_USDC.code, asset_issuer: FAKE_USDC.issuer, balance: "100000.0000000" }],
+  }),
 };
 
 export const USDC_MISSING_WALLET_DEPS: UsdcTrustlineDeps = {
