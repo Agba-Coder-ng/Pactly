@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import { Account, Asset, Keypair, Networks, Operation, StrKey, TransactionBuilder, rpc } from "@stellar/stellar-sdk";
 
 import { createApp } from "../src/app.js";
+import { resetUsdcAssetCacheForTests } from "../src/anchor/usdc.js";
 import { issuePactlyJwt } from "../src/auth/challenge.js";
 import { processEvent } from "../src/chain/event-worker.js";
 import { encryptSecret, signXdrForWallet } from "../src/custodial/keys.js";
@@ -296,7 +297,12 @@ test("a passkey confirmation and a server-side signature are recorded, under the
     await upsertPasskeyCredential(result.db, {
       id: authenticator.credentialIdBase64Url, userId, publicKey: authenticator.cosePublicKeyBase64Url, counter: 0, transports: ["internal"], createdAt: 1,
     });
-    const app = createApp(result.db, { escrowAdapter: adapter });
+    // Issue #288: /me/sign signs only what the signing policy allows; a
+    // bounded trustline to the anchor's USDC is the simplest such envelope.
+    const usdcIssuer = Keypair.random().publicKey();
+    resetUsdcAssetCacheForTests();
+    const tomlFetch = async () => new Response(`[[CURRENCIES]]\ncode="USDC"\nissuer="${usdcIssuer}"\n`);
+    const app = createApp(result.db, { escrowAdapter: adapter, localDepositDeps: { tomlFetch } });
     const auth = headers(await issuePactlyJwt(wallet));
 
     const options = (await (await app.request("/auth/assertion/options", { method: "POST", headers: auth, body: "{}" })).json()) as {
@@ -310,9 +316,12 @@ test("a passkey confirmation and a server-side signature are recorded, under the
     });
     assert.equal(verify.status, 200);
 
-    const transaction = envelope(wallet);
+    const transaction = new TransactionBuilder(new Account(wallet, "1"), { fee: "100", networkPassphrase: Networks.TESTNET })
+      .addOperation(Operation.changeTrust({ asset: new Asset("USDC", usdcIssuer), limit: "100" }))
+      .setTimeout(300)
+      .build();
     const signed = await app.request("/me/sign", { method: "POST", headers: auth, body: JSON.stringify({ unsignedXdr: transaction.toXDR() }) });
-    assert.equal(signed.status, 200);
+    assert.equal(signed.status, 200, await signed.clone().text());
 
     const [confirmation, signature] = allEntries(result);
     assert.deepEqual([confirmation?.action, confirmation?.role, confirmation?.actorWallet], ["confirm.passkey", "client", wallet]);
@@ -320,7 +329,7 @@ test("a passkey confirmation and a server-side signature are recorded, under the
     assert.notEqual(confirmation?.requestId, "chosen-by-the-caller");
     assert.deepEqual([signature?.action, signature?.role, signature?.actorWallet], ["sign.server", "server", wallet]);
     assert.equal(signature?.txHash, Buffer.from(transaction.hash()).toString("hex"));
-    assert.deepEqual(JSON.parse(signature!.detail), { operations: ["payment"] });
+    assert.deepEqual(JSON.parse(signature!.detail), { operations: ["changeTrust"] });
   } finally {
     closeDatabase(result);
   }
