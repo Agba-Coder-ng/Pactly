@@ -9,7 +9,7 @@ import "./testConfigEnv.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { Account, BASE_FEE, Keypair, Networks, Operation, Transaction, TransactionBuilder } from "@stellar/stellar-sdk";
+import { Account, BASE_FEE, Keypair, Networks, Operation, TransactionBuilder } from "@stellar/stellar-sdk";
 
 import { createApp, type App } from "../src/app.js";
 import { issuePactlyJwt, verifyPactlyJwt } from "../src/auth/challenge.js";
@@ -298,7 +298,7 @@ test("GET /me/account and POST /me/sign: 401 without a JWT, 404 NO_CUSTODIAL_ACC
   }
 });
 
-test("POST /me/sign signs an envelope with the caller's custodial key and refuses bad XDR with 400", async () => {
+test("POST /me/sign refuses a transaction outside the signing policy with 403 and bad XDR with 400", async () => {
   const result = openTestDatabase();
   try {
     const app = createApp(result.db, {
@@ -311,16 +311,11 @@ test("POST /me/sign signs an envelope with the caller's custodial key and refuse
       .setTimeout(300)
       .build();
 
+    // Issue #288: an arbitrary payment Pactly did not build is refused; the
+    // allowed transaction types are covered in signing-policy.test.ts.
     const response = await postJson(app, "/me/sign", { unsignedXdr: unsigned.toXDR() }, token);
-    const signText = await response.text();
-    assert.equal(response.status, 200, signText);
-    const { signedXdr } = JSON.parse(signText) as { signedXdr: string };
-    const signed = TransactionBuilder.fromXDR(signedXdr, NETWORK) as Transaction;
-    assert.equal(signed.signatures.length, 1);
-    const signature = signed.signatures[0]?.signature;
-    assert.ok(signature);
-    assert.ok(Keypair.fromPublicKey(walletAddress).verify(Buffer.from(signed.hash()), signature));
-    assert.equal(Buffer.from(signed.hash()).toString("hex"), Buffer.from(unsigned.hash()).toString("hex"));
+    assert.equal(response.status, 403);
+    assert.equal(((await response.json()) as { code: string }).code, "SIGNING_OPERATION_NOT_ALLOWED");
 
     const bad = await postJson(app, "/me/sign", { unsignedXdr: "not-xdr" }, token);
     assert.equal(bad.status, 400);

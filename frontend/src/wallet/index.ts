@@ -130,26 +130,13 @@ interface KitSubmitResponse {
   hash: string;
 }
 
-/** The passkey behind the smart wallet, in the shape the backend records at
- * session time so a money action can later ask for a fresh assertion. */
-interface WalletCredential {
-  id: string;
-  /** 65-byte uncompressed P-256 point (`0x04 || x || y`). */
-  publicKey: Uint8Array;
-}
-
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-async function issueSession(contractId: string, credential?: WalletCredential): Promise<Session> {
-  const verified = await apiPost<KitSessionResponse>("/auth/passkey-kit/session", {
-    contractId,
-    credential: credential ? { id: credential.id, publicKey: toBase64Url(credential.publicKey) } : undefined,
+async function issueSession(contractId: string, credentialId: string): Promise<Session> {
+  const challenge = await apiPost<{ loginId: string; options: PublicKeyCredentialRequestOptionsJSON }>(
+    "/auth/passkey-kit/session/options", { contractId, credentialId },
+  );
+  const response = await startAuthentication({ optionsJSON: challenge.options });
+  const verified = await apiPost<KitSessionResponse>("/auth/passkey-kit/session/verify", {
+    contractId, loginId: challenge.loginId, response,
   });
   return {
     token: verified.token,
@@ -169,13 +156,7 @@ async function connectExisting(): Promise<Session> {
       ? (keyId) => indexer.findWallets(SignerKey.Secp256r1(keyId))
       : undefined,
   });
-  const stored =
-    (await storage.get(connected.keyIdBase64)) ??
-    (await storage.getByContract(connected.contractId)).find((entry) => entry.keyId === connected.keyIdBase64);
-  return issueSession(
-    connected.contractId,
-    stored ? { id: stored.keyId, publicKey: stored.publicKey } : undefined,
-  );
+  return issueSession(connected.contractId, connected.keyIdBase64);
 }
 
 async function createAndDeploy(): Promise<Session> {
@@ -184,7 +165,7 @@ async function createAndDeploy(): Promise<Session> {
   const submitted = await apiPost<KitSubmitResponse>("/auth/passkey-kit/submit", { xdr: created.signedTx });
   await kit.confirmWalletCreation(created, submitted.hash);
   await kit.connectWallet({ keyId: created.keyIdBase64 });
-  return issueSession(created.contractId, { id: created.keyIdBase64, publicKey: created.publicKey });
+  return issueSession(created.contractId, created.keyIdBase64);
 }
 
 /**
@@ -261,7 +242,7 @@ async function signInvokeAuth(unsignedXdr: string): Promise<string> {
  * lock and SEP-10 go through `POST /me/sign`. A leftover `C…` session still
  * signs Soroban auth in the browser.
  */
-export async function signXdr(unsignedXdr: string, walletAddress: string): Promise<string> {
+export async function signXdr(unsignedXdr: string, walletAddress: string, assertionToken?: string): Promise<string> {
   let session = getSession();
   if (!session) {
     throw new ApiError({ code: "UNAUTHORIZED", message: "Your session ended. Sign in again to continue." }, 401);
@@ -280,12 +261,20 @@ export async function signXdr(unsignedXdr: string, walletAddress: string): Promi
     session = await connectExisting();
     saveSession(session);
   }
-  const { signedXdr } = await apiPost<{ signedXdr: string }>(
+  const activeSession = session;
+  const sign = (confirmation?: string) => apiPost<{ signedXdr: string }>(
     "/me/sign",
-    { unsignedXdr, passkeyContractId: session.passkeyContractId },
-    session.token,
+    { unsignedXdr, passkeyContractId: activeSession.passkeyContractId },
+    activeSession.token,
+    { assertionToken: confirmation },
   );
-  return signedXdr;
+  try {
+    return (await sign(assertionToken)).signedXdr;
+  } catch (error) {
+    if (!(error instanceof ApiError) || !["ASSERTION_REQUIRED", "ASSERTION_STALE"].includes(error.code)) throw error;
+    const fresh = await assertMoneyAction(activeSession);
+    return (await sign(fresh)).signedXdr;
+  }
 }
 
 interface MoneyAssertionOptionsResponse {

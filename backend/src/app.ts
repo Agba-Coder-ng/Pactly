@@ -10,14 +10,21 @@
  * black-box startup test (`db.test.ts`) is unaffected: it still spawns the
  * real process and hits `/health` over the real port.
  */
+import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
+import { listJobStatus } from "./db/jobs.js";
+import { JOB_NAMES } from "./jobs/registry.js";
 import { cors } from "hono/cors";
 import type { Context, Next } from "hono";
+import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
+import { bodyLimit } from "hono/body-limit";
 
 import {
   beginMoneyAssertion,
   finishMoneyAssertion,
   requireFreshAssertion,
+  ASSERTION_HEADER,
+  verifyMoneyAssertionToken,
   PasskeyNotRegisteredError,
 } from "./auth/assertion.js";
 import {
@@ -45,13 +52,14 @@ import {
 import {
   PasskeyKitAccountError,
   PasskeyKitSubmitError,
-  sessionForPasskeyKitWallet,
   submitPasskeyKitXdr,
 } from "./auth/passkeyKit.js";
 import { createPactlySession, listPactlySessions, RenewalError, revokePactlySession, rotatePactlySession, touchPactlySession } from "./auth/sessions.js";
+import { beginWalletLogin, finishWalletLogin, WalletLoginError, type WalletLoginDeps } from "./auth/walletLogin.js";
 import { AccountFundingError, InvalidXdrError, NoCustodialAccountError } from "./custodial/errors.js";
 import { ensureAccountReady, ensureAccountReadyInBackground, type EnsureAccountReadyDeps } from "./custodial/funding.js";
 import { signXdrForWallet } from "./custodial/keys.js";
+import { classifySigningRequest, SigningPolicyError } from "./custodial/signingPolicy.js";
 import { getUserByWalletAddress } from "./db/users.js";
 import { getProviderProfileById } from "./db/providerProfiles.js";
 import { getSlotById } from "./db/availabilitySlots.js";
@@ -170,8 +178,8 @@ import {
   parseExportRange,
 } from "./services/bookingsExport.js";
 import { config } from "./config.js";
-import { applyRateLimits, type RateLimitSettings } from "./http/rateLimit.js";
-import { DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
+import { applyRateLimits, clientIp, defaultRateLimitStore, type RateLimitSettings } from "./http/rateLimit.js";
+import { custodialSignatureAudit, DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
 import { listEscrowEventsForParties } from "./db/escrowEvents.js";
 
 import {
@@ -286,7 +294,7 @@ export async function requirePactlyAuth(c: Context<{ Variables: Variables }>, ne
   } catch (error) {
     if (error instanceof PactlyJwtError) {
       // Check if this was specifically an expired token
-      const cause = (error as Error).cause as Error | undefined;
+      const cause = (error as Error).cause as (Error & { code?: string }) | undefined;
       const isExpired = cause && (cause.name === "JWTExpired" || cause.code === "ERR_JWT_EXPIRED");
       
       if (isExpired) {
@@ -433,6 +441,8 @@ export interface CreateAppOptions {
    * `config` and share one process-wide store. A test passes its own
    * `store`/`now` so counts never leak between tests. */
   rateLimit?: Partial<RateLimitSettings>;
+  walletLoginDeps?: WalletLoginDeps;
+  walletLoginAvailable?: boolean;
 }
 
 export function createApp(db: Db, options: CreateAppOptions = {}): App {
@@ -631,40 +641,56 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
   });
 
-  app.post("/auth/passkey-kit/session", async (c) => {
-    const body = await c.req.json().catch(() => undefined);
-    const contractId = typeof body?.contractId === "string" ? body.contractId : undefined;
-    if (!contractId) {
-      return c.json({ code: "invalid_request", message: "contractId is required." }, 400);
+  app.on("POST", ["/auth/passkey-kit/session/options", "/auth/passkey-kit/session/verify"], bodyLimit({
+    maxSize: 16_384, onError: c => c.json({ code: "invalid_request", message: "Assertion is too large." }, 413),
+  }), async (c) => {
+    if (options.walletLoginAvailable === false) {
+      return c.json({ code: "WALLET_LOGIN_UNAVAILABLE", message: "Wallet login needs persistent storage." }, 503);
     }
-    // Issue #13: the browser's own Passkey Kit record is the only place the
-    // smart wallet's passkey public key exists, so it is recorded here, at
-    // session time, for the step-up assertion every money action requires.
-    const rawCredential: unknown = body?.credential;
-    const credential =
-      typeof rawCredential === "object" && rawCredential !== null &&
-      typeof (rawCredential as { id?: unknown }).id === "string" &&
-      typeof (rawCredential as { publicKey?: unknown }).publicKey === "string"
-        ? {
-            id: (rawCredential as { id: string }).id,
-            publicKey: (rawCredential as { publicKey: string }).publicKey,
-            transports: Array.isArray((rawCredential as { transports?: unknown }).transports)
-              ? ((rawCredential as { transports: unknown[] }).transports.filter((t): t is string => typeof t === "string"))
-              : undefined,
-          }
-        : undefined;
+    const body = await c.req.json().catch(() => null);
+    const contractId = typeof body?.contractId === "string" ? body.contractId : "";
+    const ip = clientIp(c, options.rateLimit?.trustProxy ?? config.trustProxy);
+    const store = options.rateLimit?.store ?? defaultRateLimitStore;
+    const now = (options.rateLimit?.now ?? Date.now)();
+    const window = store.hit(`wallet-login-request:${ip}`, 60_000, now);
+    if (window.count > 30) {
+      c.header("Retry-After", String(Math.max(1, Math.ceil((window.resetAtMs - now) / 1000))));
+      return c.json({ code: "RATE_LIMITED", message: "Wait before trying again." }, 429);
+    }
     try {
-      const verified = await sessionForPasskeyKitWallet(db, contractId, credential);
-      return c.json({ ...await createPactlySession(db, verified.walletAddress, c.req.header("user-agent")), contractId }, 201);
+      if (c.req.path.endsWith("/options")) {
+        return c.json(await beginWalletLogin(db, contractId,
+          typeof body?.credentialId === "string" ? body.credentialId : "", ip, options.walletLoginDeps ?? {}));
+      }
+      const loginId = typeof body?.loginId === "string" ? body.loginId : "";
+      const response: unknown = body?.response;
+      if (!loginId || !response || typeof response !== "object") {
+        return c.json({ code: "invalid_request", message: "A sign-in challenge and assertion are required." }, 400);
+      }
+      const verified = await finishWalletLogin(db, contractId, loginId, response as AuthenticationResponseJSON,
+        ip, options.walletLoginDeps ?? {});
+      return c.json({ ...await createPactlySession(db, verified.walletAddress, c.req.header("user-agent")), contractId: verified.contractId }, 201);
     } catch (error) {
       if (error instanceof PasskeyKitAccountError) {
         return c.json({ code: "PASSKEY_KIT_ACCOUNT", message: error.message }, 400);
+      }
+      if (error instanceof WalletLoginError) {
+        if (error.retryAfter !== undefined) c.header("Retry-After", String(error.retryAfter));
+        return c.json({ code: "WALLET_LOGIN", message: error.message }, error.status);
       }
       throw error;
     }
   });
 
   app.post("/auth/renew", async (c) => {
+    const ip = clientIp(c, options.rateLimit?.trustProxy ?? config.trustProxy);
+    const store = options.rateLimit?.store ?? defaultRateLimitStore;
+    const now = (options.rateLimit?.now ?? Date.now)();
+    const window = store.hit(`auth-renew:${ip}`, 60_000, now);
+    if (window.count > 30) {
+      c.header("Retry-After", String(Math.max(1, Math.ceil((window.resetAtMs - now) / 1000))));
+      return c.json({ code: "RATE_LIMITED", message: "Wait before trying again." }, 429);
+    }
     const body = await c.req.json().catch(() => undefined);
     try {
       return c.json(await rotatePactlySession(db, body?.renewalToken));
@@ -765,16 +791,47 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * one place a user's secret is ever used, and only for the wallet the
    * JWT names (there is no wallet field in the body to substitute). */
   app.post("/me/sign", requirePactlyAuth, async (c) => {
+    const walletAddress = c.get("walletAddress");
+    const now = options.rateLimit?.now?.() ?? Date.now();
+    const limit = (options.rateLimit?.store ?? defaultRateLimitStore).hit(`custodial-sign:${walletAddress}`, 60_000, now);
+    if (limit.count > 30) {
+      c.header("Retry-After", String(Math.ceil((limit.resetAtMs - now) / 1_000)));
+      return c.json({ code: "SIGNING_RATE_LIMITED", message: "Too many signing requests. Try again shortly." }, 429);
+    }
     const body = await c.req.json().catch(() => undefined);
     const unsignedXdr = typeof body?.unsignedXdr === "string" ? body.unsignedXdr : undefined;
-    const passkeyContractId = typeof body?.passkeyContractId === "string" ? body.passkeyContractId : undefined;
-    if (!unsignedXdr) {
-      return c.json({ code: "invalid_request", message: "unsignedXdr is required." }, 400);
+    if (!unsignedXdr || unsignedXdr.length > 100_000) {
+      return c.json({ code: "invalid_request", message: "A valid unsignedXdr is required." }, 400);
+    }
+    if (body.passkeyContractId !== undefined && typeof body.passkeyContractId !== "string") {
+      return c.json({ code: "invalid_request", message: "Invalid passkey contract ID." }, 400);
+    }
+    const passkeyContractId = body.passkeyContractId as string | undefined;
+    if (!passkeyContractId && !(await getUserByWalletAddress(db, walletAddress))) {
+      return c.json({ code: "NO_CUSTODIAL_ACCOUNT", message: "No Pactly account holds this wallet." }, 404);
     }
     try {
-      const signedXdr = await signXdrForWallet(db, c.get("walletAddress"), unsignedXdr, { passkeyContractId });
+      const decision = await classifySigningRequest(
+        db, walletAddress, unsignedXdr, passkeyContractId, localDepositDeps.tomlFetch ?? localDepositDeps.fetchImpl,
+      );
+      if (decision.freshAssertion) {
+        const token = c.req.header(ASSERTION_HEADER);
+        if (!token) return c.json({ code: "ASSERTION_REQUIRED", message: "Confirm this action with your passkey." }, 403);
+        const assertion = await verifyMoneyAssertionToken(token).catch(() => null);
+        if (assertion?.walletAddress !== walletAddress) {
+          return c.json({ code: "ASSERTION_STALE", message: "Confirm again to continue." }, 403);
+        }
+      }
+      const signedXdr = await signXdrForWallet(db, walletAddress, unsignedXdr, { passkeyContractId });
+      await db.insert(custodialSignatureAudit).values({
+        id: randomUUID(), walletAddress, classification: decision.classification,
+        transactionHash: decision.hash, signedAt: Math.floor(Date.now() / 1000),
+      }).run();
       return c.json({ signedXdr });
     } catch (error) {
+      if (error instanceof SigningPolicyError) {
+        return c.json({ code: error.code, message: error.message }, 403);
+      }
       if (error instanceof NoCustodialAccountError) {
         return c.json({ code: "NO_CUSTODIAL_ACCOUNT", message: error.message }, 404);
       }
@@ -1092,8 +1149,15 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         400,
       );
     }
+    const weekday: unknown = body?.weekday;
+    if (weekday !== undefined && !(typeof weekday === "number" && Number.isInteger(weekday) && weekday >= 0 && weekday <= 6)) {
+      return c.json(
+        { code: "INVALID_SLOTS", message: "weekday must be 0 (Sunday) through 6 (Saturday).", details: { weekday: "invalid" } },
+        400,
+      );
+    }
     try {
-      const profile = await updateProviderAvailability(db, c.get("walletAddress"), slots);
+      const profile = await updateProviderAvailability(db, c.get("walletAddress"), { slots, weekday });
       return c.json(profile);
     } catch (error) {
       if (error instanceof NotAProviderError) {
@@ -1117,10 +1181,12 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         title: text(body?.title),
         bio: text(body?.bio),
         languages: Array.isArray(body?.languages)
-          ? body.languages.filter((l): l is string => typeof l === "string")
+          ? body.languages.filter((l: unknown): l is string => typeof l === "string")
           : [],
         sessionLengthMinutes: int(body?.sessionLengthMinutes),
         location: text(body?.location),
+        ...(body?.noticeText !== undefined ? { noticeText: body.noticeText } : {}),
+        ...(body?.noticeEndDate !== undefined ? { noticeEndDate: body.noticeEndDate } : {}),
       });
       return c.json(profile);
     } catch (error) {
@@ -2565,6 +2631,13 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
   app.get("/admin/audit", requirePactlyAuth, requireAdmin, async (c) => {
     const rows = await listAdminDecisionAudit(db);
     return c.json({ audit: rows });
+  });
+
+  // Issue #264: every background job's lease and history -- registered
+  // jobs that have never run are listed too, and rows left by a job since
+  // removed from the code are flagged `registered: false`.
+  app.get("/admin/jobs", requirePactlyAuth, requireAdmin, (c) => {
+    return c.json({ jobs: listJobStatus(db, JOB_NAMES) });
   });
 
   app.post("/admin/applications/:id/decide", requirePactlyAuth, requireAdmin, async (c) => {

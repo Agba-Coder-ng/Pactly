@@ -10,6 +10,8 @@
 //! Story 1.5 extends the same `#[contractimpl]` block with the three ways a
 //! booking ends without that confirmation — `cancel_by_professional`,
 //! `cancel_by_client` and `claim_no_show` — each signed by the party it serves.
+//! An administrator can propose and cancel a successor; only the proposed
+//! address can accept. The administrator can also pause new deposits.
 
 pub mod error;
 pub mod events;
@@ -70,6 +72,73 @@ impl EscrowContract {
         storage::get_admin(&env)
     }
 
+    /// Propose a replacement administrator. A later proposal replaces this one.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        let admin = storage::get_admin(&env)?;
+        admin.require_auth();
+
+        if new_admin == admin || new_admin == env.current_contract_address() {
+            return Err(Error::InvalidAdmin);
+        }
+
+        storage::set_pending_admin(&env, &new_admin);
+        events::AdminProposed { admin, new_admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Accept the role using the pending administrator's own authorization.
+    pub fn accept_admin(env: Env) -> Result<(), Error> {
+        let new_admin = storage::get_pending_admin(&env).ok_or(Error::NoPendingAdmin)?;
+        new_admin.require_auth();
+
+        let old_admin = storage::get_admin(&env)?;
+        storage::set_admin(&env, &new_admin);
+        storage::clear_pending_admin(&env);
+        events::AdminAccepted {
+            old_admin,
+            new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Withdraw the current administrator's pending proposal.
+    pub fn cancel_admin_proposal(env: Env) -> Result<(), Error> {
+        let admin = storage::get_admin(&env)?;
+        admin.require_auth();
+        let proposed_admin = storage::get_pending_admin(&env).ok_or(Error::NoPendingAdmin)?;
+
+        storage::clear_pending_admin(&env);
+        events::AdminCancelled {
+            admin,
+            proposed_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Read the pending proposal, if there is one.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        storage::get_pending_admin(&env)
+    }
+
+    /// Toggle the deposit pause. Repeating the current value requires auth but
+    /// does not write storage or publish a change event.
+    pub fn set_paused(env: Env, paused: bool) -> Result<(), Error> {
+        let admin = storage::get_admin(&env)?;
+        admin.require_auth();
+        if storage::is_paused(&env) != paused {
+            storage::set_paused(&env, paused);
+            events::PauseChanged { admin, paused }.publish(&env);
+        }
+        Ok(())
+    }
+
+    /// Read whether new deposits are disabled.
+    pub fn is_paused(env: Env) -> bool {
+        storage::is_paused(&env)
+    }
+
     /// Lock a booking's deposit in the contract's custody.
     ///
     /// Requires `client`'s authorization: only the payer can move their own
@@ -91,6 +160,7 @@ impl EscrowContract {
     /// than a stored record's settleable lifetime, [`Error::InvalidParties`]
     /// when the professional is the client or this contract, and
     /// [`Error::BookingExists`] for an id already in use.
+    /// [`Error::Paused`] while new deposits are disabled.
     pub fn create_booking(
         env: Env,
         booking_id: BookingId,
@@ -106,6 +176,10 @@ impl EscrowContract {
         // next, so no deposit can be locked in a contract that has no admin.
         if !storage::has_admin(&env) {
             return Err(Error::NotInitialized);
+        }
+
+        if storage::is_paused(&env) {
+            return Err(Error::Paused);
         }
 
         if amount <= 0 {
@@ -151,6 +225,8 @@ impl EscrowContract {
                 amount,
                 cancel_deadline,
                 state: BookingState::Locked,
+                dispute_opener: None,
+                disputed_at: None,
             },
         );
 
@@ -335,6 +411,92 @@ impl EscrowContract {
 
         Ok(())
     }
+
+    /// Freeze a locked deposit while either booking party contests settlement.
+    pub fn open_dispute(env: Env, booking_id: BookingId, opener: Address) -> Result<(), Error> {
+        opener.require_auth();
+        let mut booking = storage::get_booking(&env, &booking_id)?;
+        if opener != booking.client && opener != booking.professional {
+            return Err(Error::InvalidDisputeOpener);
+        }
+        if booking.state != BookingState::Locked {
+            return Err(Error::InvalidState);
+        }
+
+        let opened_at = env.ledger().timestamp();
+        booking.state = BookingState::Disputed;
+        booking.dispute_opener = Some(opener.clone());
+        booking.disputed_at = Some(opened_at);
+        storage::set_booking(&env, &booking_id, &booking);
+        events::DisputeOpened {
+            booking_id,
+            amount: booking.amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Let the original opener lift the freeze without settling the deposit.
+    pub fn withdraw_dispute(env: Env, booking_id: BookingId) -> Result<(), Error> {
+        let mut booking = storage::get_booking(&env, &booking_id)?;
+        let opener = booking.dispute_opener.clone().ok_or(Error::InvalidState)?;
+        opener.require_auth();
+        if booking.state != BookingState::Disputed {
+            return Err(Error::InvalidState);
+        }
+
+        booking.state = BookingState::Locked;
+        storage::set_booking(&env, &booking_id, &booking);
+        events::DisputeWithdrawn {
+            booking_id,
+            amount: booking.amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Distribute the whole disputed deposit according to the admin's decision.
+    pub fn resolve_dispute(
+        env: Env,
+        booking_id: BookingId,
+        to_client: i128,
+        to_professional: i128,
+    ) -> Result<(), Error> {
+        storage::get_admin(&env)?.require_auth();
+        let mut booking = storage::get_booking(&env, &booking_id)?;
+        if booking.state != BookingState::Disputed {
+            return Err(Error::InvalidState);
+        }
+        if to_client < 0
+            || to_professional < 0
+            || to_client.checked_add(to_professional) != Some(booking.amount)
+        {
+            return Err(Error::InvalidResolutionAmounts);
+        }
+
+        let token = TokenClient::new(&env, &booking.token);
+        let escrow = env.current_contract_address();
+        if to_client > 0 {
+            token.transfer(&escrow, &booking.client, &to_client);
+        }
+        if to_professional > 0 {
+            token.transfer(&escrow, &booking.professional, &to_professional);
+        }
+
+        // A full client refund is Refunded; any professional payout is Released.
+        booking.state = if to_professional == 0 {
+            BookingState::Refunded
+        } else {
+            BookingState::Released
+        };
+        storage::set_booking(&env, &booking_id, &booking);
+        events::DisputeResolved {
+            booking_id,
+            to_professional,
+        }
+        .publish(&env);
+        Ok(())
+    }
 }
 
 /// Which side of a booking a settlement pays out to.
@@ -383,3 +545,6 @@ fn settle(env: &Env, booking_id: &BookingId, booking: &mut Booking, payee: Payee
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod proptests;

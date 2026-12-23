@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, eq, isNull, lte } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, lte } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { pactlySessions, rotatedRenewals } from "../db/schema.js";
 import { issuePactlyJwt, JWT_TTL_SECONDS } from "./challenge.js";
@@ -120,4 +120,11 @@ export function revokeIdlePactlySessions(db: Db, now = Date.now()): number {
   const result = db.update(pactlySessions).set({ revokedAt: now })
     .where(and(isNull(pactlySessions.revokedAt), lte(pactlySessions.lastSeenAt, now - SESSION_IDLE_SECONDS * 1000))).run();
   return result.changes;
+}
+
+/** Spent renewal tokens only matter while their session can still be
+ * revoked; once it is revoked they are deleted. */
+export function purgeRotatedRenewals(db: Db): number {
+  const revoked = db.select({ id: pactlySessions.id }).from(pactlySessions).where(isNotNull(pactlySessions.revokedAt));
+  return db.delete(rotatedRenewals).where(inArray(rotatedRenewals.sessionId, revoked)).run().changes;
 }

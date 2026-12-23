@@ -5,8 +5,8 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { eq } from "drizzle-orm";
 import { verifyPactlyJwt } from "../src/auth/challenge.js";
 import { issueMoneyAssertionToken, verifyMoneyAssertionToken } from "../src/auth/assertion.js";
-import { createPactlySession, listPactlySessions, RenewalError, revokeIdlePactlySessions, revokePactlySession, rotatePactlySession, SESSION_IDLE_SECONDS, touchPactlySession } from "../src/auth/sessions.js";
-import { pactlySessions } from "../src/db/schema.js";
+import { createPactlySession, listPactlySessions, purgeRotatedRenewals, RenewalError, revokeIdlePactlySessions, revokePactlySession, rotatePactlySession, SESSION_IDLE_SECONDS, touchPactlySession } from "../src/auth/sessions.js";
+import { pactlySessions, rotatedRenewals } from "../src/db/schema.js";
 import { closeDatabase, openTestDatabase } from "./helpers.js";
 
 test("sign-in persists a session and a hashed renewal token", async () => {
@@ -79,4 +79,19 @@ test("device list is wallet scoped; targeted revocation and idle sweep stop acce
 test("money assertions carry the issuing session id", async () => {
   const token = await issueMoneyAssertionToken(Keypair.random().publicKey(), { sessionId: "session-one" });
   assert.equal((await verifyMoneyAssertionToken(token)).sessionId, "session-one");
+});
+
+test("spent renewal tokens are purged once their session is revoked", async () => {
+  const result = openTestDatabase();
+  try {
+    const wallet = Keypair.random().publicKey();
+    const live = await createPactlySession(result.db, wallet);
+    await rotatePactlySession(result.db, live.renewalToken);
+    const ended = await createPactlySession(result.db, wallet);
+    await rotatePactlySession(result.db, ended.renewalToken);
+    revokePactlySession(result.db, ended.sessionId, wallet);
+    assert.equal(purgeRotatedRenewals(result.db), 1);
+    const left = result.db.select().from(rotatedRenewals).all();
+    assert.deepEqual(left.map((row) => row.sessionId), [live.sessionId]);
+  } finally { closeDatabase(result); }
 });
