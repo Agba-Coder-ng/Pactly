@@ -927,8 +927,7 @@ test("the runner's scheduled integrity check reports a damaged database, and its
       maintenance: { sqlite: sound.sqlite, backupDir: backups, backupIntervalMs: 10, backupKeep: 2, integrityIntervalMs: 10, onIntegrityFailure: (error) => failures.push(error) },
     });
     await new Promise((resolve) => setTimeout(resolve, 120));
-    runner.stop();
-    closeDatabase(sound);
+    await runner.stop();
     assert.deepEqual(failures, []);
     assert.equal(listBackups(backups).length, 2);
 
@@ -943,8 +942,10 @@ test("the runner's scheduled integrity check reports a damaged database, and its
       maintenance: { sqlite: damaged, integrityIntervalMs: 10, onIntegrityFailure: (error) => seen.push(error) },
     });
     await new Promise((resolve) => setTimeout(resolve, 60));
-    watcher.stop();
+    await watcher.stop();
     damaged.close();
+    // The runner keeps its job leases in this database, so it closes last.
+    closeDatabase(sound);
     assert.ok(seen.length > 0, "the damaged database must be reported");
   } finally {
     rmSync(directory, { recursive: true, force: true });

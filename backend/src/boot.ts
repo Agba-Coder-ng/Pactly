@@ -23,7 +23,9 @@ export interface BootedServer {
   app: App;
   /** Stops the runner, checkpoints and closes the database, releases the
    * lock. Safe to call more than once. */
-  shutdown: () => void;
+  /** Stops the jobs (waiting for one that is running), then closes the
+   * database and releases the lock. */
+  shutdown: () => Promise<void>;
 }
 
 /** Startup refused because the database file is damaged. */
@@ -74,12 +76,15 @@ export function boot(): Promise<BootedServer> {
         return {
           db,
           app: createApp(db),
-          shutdown: () => {
+          shutdown: async () => {
             if (stopped) return;
             stopped = true;
-            runner.stop();
-            closeDatabase({ sqlite });
-            lock.release();
+            try {
+              await runner.stop();
+            } finally {
+              closeDatabase({ sqlite });
+              lock.release();
+            }
           },
         };
       } catch (error) {

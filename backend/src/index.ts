@@ -28,15 +28,12 @@ function stop(signal: NodeJS.Signals): void {
   if (stopping) return;
   stopping = true;
   console.log(`[backend] ${signal} received, shutting down`);
-  server.close(() => {
-    booted.shutdown();
-    process.exit(0);
-  });
+  const exit = () => {
+    void booted.shutdown().finally(() => process.exit(0));
+  };
+  server.close(exit);
   // Open keep-alive connections must not hold the shutdown up forever.
-  setTimeout(() => {
-    booted.shutdown();
-    process.exit(0);
-  }, 5_000).unref();
+  setTimeout(exit, 5_000).unref();
 }
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
