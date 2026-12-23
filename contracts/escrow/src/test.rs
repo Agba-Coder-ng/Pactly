@@ -182,6 +182,20 @@ impl Fixture {
         ]
     }
 
+    /// The dispute events keep the original layout: topics `(name,
+    /// booking_id)` and the bare amount as data.
+    fn expected_single_value_event(&self, name: Symbol) -> Vec<(Address, Vec<Val>, Val)> {
+        let topics: Vec<Val> = (name, self.booking_id.clone()).into_val(&self.env);
+        vec![
+            &self.env,
+            (
+                self.contract_id.clone(),
+                topics,
+                self.amount.into_val(&self.env),
+            ),
+        ]
+    }
+
     fn expected_locked_event(&self) -> Vec<(Address, Vec<Val>, Val)> {
         self.expected_event(
             symbol_short!("locked"),
@@ -346,7 +360,7 @@ fn either_party_can_open_a_dispute_with_a_timestamp_and_event() {
         );
         assert_eq!(
             f.own_events(),
-            f.expected_event(Symbol::new(&f.env, "dispute_opened"))
+            f.expected_single_value_event(Symbol::new(&f.env, "dispute_opened"))
         );
         let stored = f.env.as_contract(&f.contract_id, || {
             storage::get_booking(&f.env, &f.booking_id).unwrap()
@@ -562,7 +576,7 @@ fn only_the_opener_can_withdraw_a_dispute_and_resolution_then_fails() {
     );
     assert_eq!(
         f.own_events(),
-        f.expected_event(Symbol::new(&f.env, "dispute_withdrawn"))
+        f.expected_single_value_event(Symbol::new(&f.env, "dispute_withdrawn"))
     );
     let stored = f.env.as_contract(&f.contract_id, || {
         storage::get_booking(&f.env, &f.booking_id).unwrap()
