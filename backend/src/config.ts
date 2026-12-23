@@ -215,6 +215,18 @@ export interface Config {
   ttlBatchSize: number;
   /** Maximum bookings one keeper tick will touch. */
   ttlTickCeiling: number;
+  /** Per-call Trustless Work timeout. */
+  trustlessWorkTimeoutMs: number;
+  /** Extra attempts after the first for an idempotent Trustless Work read. */
+  trustlessWorkReadRetries: number;
+  /** Consecutive availability failures that open the breaker. */
+  trustlessWorkBreakerThreshold: number;
+  /** How long the breaker stays open before a single probe. */
+  trustlessWorkBreakerOpenMs: number;
+  /** Serverless reconcile is skipped when one completed within this window. */
+  trustlessWorkReconcileMinIntervalMs: number;
+  /** Maximum `listEscrows` pages followed in one reconcile pass. */
+  trustlessWorkListMaxPages: number;
   /** Issue #263: where the runner writes rotating online backups. Empty
    * (the default) turns scheduled backups off; a relative path is resolved
    * against backend/. */
@@ -267,6 +279,12 @@ function loadConfig(): Config {
     ttlMarginLedgers: optionalPositiveInt("ESCROW_TTL_MARGIN_LEDGERS", 17_280),
     ttlBatchSize: optionalPositiveInt("ESCROW_TTL_BATCH_SIZE", 50),
     ttlTickCeiling: optionalPositiveInt("ESCROW_TTL_TICK_CEILING", 400),
+    trustlessWorkTimeoutMs: optionalPositiveInt("TRUSTLESS_WORK_TIMEOUT_MS", 10_000),
+    trustlessWorkReadRetries: optionalPositiveInt("TRUSTLESS_WORK_READ_RETRIES", 2),
+    trustlessWorkBreakerThreshold: optionalPositiveInt("TRUSTLESS_WORK_BREAKER_THRESHOLD", 5),
+    trustlessWorkBreakerOpenMs: optionalPositiveInt("TRUSTLESS_WORK_BREAKER_OPEN_MS", 30_000),
+    trustlessWorkReconcileMinIntervalMs: optionalPositiveInt("TRUSTLESS_WORK_RECONCILE_MIN_INTERVAL_MS", 15_000),
+    trustlessWorkListMaxPages: optionalPositiveInt("TRUSTLESS_WORK_LIST_MAX_PAGES", 10),
     backupDir: optionalPath("PACTLY_BACKUP_DIR"),
     backupIntervalMinutes: optionalPositiveInt("PACTLY_BACKUP_INTERVAL_MINUTES", 60),
     backupKeep: optionalPositiveInt("PACTLY_BACKUP_KEEP", 24),

@@ -82,6 +82,10 @@ export interface StartRunnerOptions {
   ttlKeeperEnabled?: () => boolean;
   /** Replaces the keeper pass itself (tests only). */
   runTtlKeeper?: () => Promise<void>;
+  /** When set, reconcile only this booking instead of every open booking. */
+  bookingId?: string;
+  /** Skip the Trustless Work reconcile (breaker open, or min interval). */
+  skipReconcile?: boolean;
   /** Replaces the registry's jobs (tests only: the registry is the one
    * place real jobs are declared). */
   jobs?: JobDefinition[];
@@ -196,6 +200,8 @@ function resolveRegistryJobs(db: Db, options: StartRunnerOptions, log: (message:
       ...(options.ttlKeeperIntervalMs !== undefined ? { ttlKeeperIntervalMs: options.ttlKeeperIntervalMs } : {}),
       ttlKeeperEnabled: options.ttlKeeperEnabled ?? defaultTtlKeeperEnabled,
       runTtlKeeper: options.runTtlKeeper ?? (() => runLiveTtlKeeper(db, log)),
+      ...(options.bookingId !== undefined ? { bookingId: options.bookingId } : {}),
+      ...(options.skipReconcile !== undefined ? { skipReconcile: options.skipReconcile } : {}),
     })
   );
 }
