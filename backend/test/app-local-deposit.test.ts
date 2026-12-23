@@ -4,6 +4,7 @@
  * `tr-mock-anchor.fly.dev`. Covers the I/O matrix's HTTP-boundary rows.
  */
 import "./testConfigEnv.js";
+import { sessionJwt } from "./helpers.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Account, Keypair, TransactionBuilder, WebAuth } from "@stellar/stellar-sdk";
@@ -162,7 +163,7 @@ function makeRouter(anchorServer: Keypair, state: RouterState): AnchorFetchLike 
 }
 
 async function authHeader(walletAddress: string): Promise<Record<string, string>> {
-  const token = await issuePactlyJwt(walletAddress);
+  const token = await sessionJwt(walletAddress);
   return { authorization: `Bearer ${token}`, "content-type": "application/json" };
 }
 

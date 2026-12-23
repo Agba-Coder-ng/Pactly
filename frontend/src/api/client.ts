@@ -5,6 +5,7 @@
  * carrying the backend's own `{code, message, details?}` envelope (AD-11)
  * -- every screen catches this shape, never a raw `Response`.
  */
+import { renewSession, tokenForRequest } from "../lib/pactlySession";
 
 export interface ApiErrorEnvelope {
   code: string;
@@ -37,18 +38,10 @@ function assertionHeaders(assertionToken?: string): HeadersInit | undefined {
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  let response: Response;
-  try {
-    response = await fetch(`/api${path}`, {
-      ...init,
-      headers: {
-        "content-type": "application/json",
-        ...init.headers,
-      },
-    });
-  } catch {
-    throw new ApiError({ code: "NETWORK", message: "Connection dropped. Please try again." }, 0);
-  }
+  const response = await fetchWithRenewal(path, {
+    ...init,
+    headers: { "content-type": "application/json", ...(init.headers as Record<string, string> | undefined) },
+  });
 
   if (!response.ok) {
     const envelope = await response
@@ -61,6 +54,35 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     return undefined as T;
   }
   return (await response.json()) as T;
+}
+
+async function fetchWithRenewal(path: string, init: RequestInit): Promise<Response> {
+  // A plain record, not `Headers`: header names keep the case they were
+  // given in (`Idempotency-Key`), as callers and tests read them.
+  const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
+  const authKey = Object.keys(headers).find((name) => name.toLowerCase() === "authorization") ?? "authorization";
+  const original = headers[authKey]?.replace(/^Bearer\s+/i, "");
+  let token = await tokenForRequest(original);
+  const send = async (): Promise<Response> => {
+    if (token) headers[authKey] = `Bearer ${token}`;
+    try {
+      return await fetch(`/api${path}`, { ...init, headers });
+    } catch {
+      throw new ApiError({ code: "NETWORK", message: "Connection dropped. Please try again." }, 0);
+    }
+  };
+  let response = await send();
+  if (response.status === 401 && token && path !== "/auth/renew") {
+    const body = await response.clone().json().catch(() => undefined) as ApiErrorEnvelope | undefined;
+    if (body?.code === "session_expired") {
+      const renewed = await renewSession(token).catch(() => undefined);
+      if (renewed) {
+        token = renewed.token;
+        response = await send();
+      }
+    }
+  }
+  return response;
 }
 
 export interface ApiRequestOptions {
@@ -115,16 +137,11 @@ export async function apiDownload(
   path: string,
   token?: string,
 ): Promise<{ blob: Blob; filename?: string }> {
-  let response: Response;
-  try {
-    response = await fetch(`/api${path}`, { headers: authHeaders(token) });
-  } catch {
-    throw new ApiError({ code: "NETWORK", message: "Connection dropped. Your deposit is untouched." }, 0);
-  }
+  const response = await fetchWithRenewal(path, { headers: authHeaders(token) });
   if (!response.ok) {
     const envelope = await response
       .json()
-      .catch(() => ({ code: "unknown_error", message: "Connection dropped. Your deposit is untouched." }));
+      .catch(() => ({ code: "unknown_error", message: "Connection dropped. Please try again." }));
     throw new ApiError(envelope as ApiErrorEnvelope, response.status);
   }
   const filename = response.headers.get("content-disposition")?.match(/filename="?([^";]+)"?/i)?.[1];
