@@ -59,6 +59,10 @@ async function runLiveTtlKeeper(db: Db, log: (message: string) => void): Promise
     marginLedgers: config.ttlMarginLedgers,
     batchSize: config.ttlBatchSize,
     ceiling: config.ttlTickCeiling,
+    log,
+  });
+}
+
 /** Issue #226: the native contract's event worker and its reconciler
  * against contract storage. Imported lazily: both talk to the RPC. */
 async function runLiveEventWorker(db: Db, log: (message: string) => void): Promise<void> {
