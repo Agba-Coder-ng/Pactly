@@ -161,6 +161,31 @@ pub struct Forfeited {
     pub amount: i128,
 }
 
+/// A locked booking has moved to a new cancellation deadline and appointment.
+///
+/// Emitted by `reschedule` after the stored timestamps change. No money moves,
+/// so the payload carries the old and new times rather than an amount: a
+/// consumer that only watched `cancel_deadline` on the previous `locked` event
+/// would otherwise keep enforcing the slot the booking just left.
+///
+/// Topics: `("rescheduled", booking_id)`. Data: map of the four timestamps.
+#[contractevent(topics = ["rescheduled"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Rescheduled {
+    /// The booking that moved.
+    #[topic]
+    pub booking_id: BookingId,
+    /// `cancel_deadline` before this call, in UTC epoch seconds.
+    pub old_cancel_deadline: u64,
+    /// `cancel_deadline` after this call, in UTC epoch seconds.
+    pub new_cancel_deadline: u64,
+    /// `appointment_at` before this call, in UTC epoch seconds. Zero when the
+    /// booking had never been moved.
+    pub old_appointment_at: u64,
+    /// `appointment_at` after this call, in UTC epoch seconds.
+    pub new_appointment_at: u64,
+}
+
 /// A booking's deposit was frozen at the request of one of its parties.
 #[contractevent(topics = ["dispute_opened"], data_format = "single-value")]
 #[derive(Clone, Debug, Eq, PartialEq)]
