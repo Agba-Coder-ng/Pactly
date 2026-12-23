@@ -112,6 +112,14 @@ npm run dev                 # backend + frontend together
 
 The backend reads every variable once in `backend/src/config.ts` and exits, naming the variable, if one is missing from `.env`.
 
+#### End-to-end tests of the escrow contract
+
+```bash
+npm run e2e                 # needs Docker or Podman running, and Rust
+```
+
+This builds `contracts/escrow/`, deploys it with a test token to a throwaway Stellar network in a container, and runs the tests in `backend/e2e/` against it. It never touches testnet and needs no `.env`. Without a running container runtime it prints that it was skipped and exits successfully. The first run downloads the network image.
+
 #### Without a Trustless Work key
 
 ```bash
