@@ -179,6 +179,7 @@ export interface Config {
   passkeyRpOrigins: string[];
   /** OpenZeppelin Channels relayer (Passkey Kit). Empty = fee-bump locally. */
   passkeyRelayerBaseUrl: string;
+  passkeyWalletWasmHash: string;
   passkeyRelayerApiKey: string;
   /** Per-IP request limits (`http/rateLimit.ts`). Discovery covers the
    * public browse/search/profile reads; booking covers `/bookings/...` and
@@ -213,6 +214,7 @@ function loadConfig(): Config {
     passkeyRpId: optional("PACTLY_RP_ID", "localhost"),
     passkeyRpOrigins: optionalList("PACTLY_RP_ORIGIN", "http://localhost:5173"),
     passkeyRelayerBaseUrl: optional("PASSKEY_RELAYER_BASE_URL", ""),
+    passkeyWalletWasmHash: optional("PASSKEY_WALLET_WASM_HASH", "97ce047884106b1c6c3bb40b8973cc48db1c4dad95c9e20462bf2c701daa764e").toLowerCase(),
     passkeyRelayerApiKey: optional("PASSKEY_RELAYER_API_KEY", ""),
     rateLimitWindowSeconds: optionalPositiveInt("PACTLY_RATE_LIMIT_WINDOW_SECONDS", 60),
     idempotencyRetentionSeconds: optionalPositiveInt("PACTLY_IDEMPOTENCY_RETENTION_SECONDS", 86400),
