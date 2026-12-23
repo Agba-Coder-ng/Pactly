@@ -112,6 +112,18 @@ npm run dev                 # backend + frontend together
 
 The backend reads every variable once in `backend/src/config.ts` and exits, naming the variable, if one is missing from `.env`.
 
+#### Audit log
+
+Every step that moves money and every admin action is stored in `audit_log`, an append-only table in which each entry carries the hash of the one before it. To check it:
+
+```bash
+npm run -w backend audit:verify                                # the configured database
+npm run -w backend audit:verify -- --db backup.db              # any other file; opened read-only
+npm run -w backend audit:verify -- --expect <seq>:<hash>       # also detects a log that was cut short
+```
+
+The command exits with 1 and names the first broken entry. A log that lost its newest entries, for example after restoring a backup, still looks intact on its own. Note down `GET /admin/audit/head` somewhere outside the database from time to time and pass it as `--expect`.
+
 #### End-to-end tests of the escrow contract
 
 ```bash

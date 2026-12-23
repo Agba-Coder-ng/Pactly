@@ -65,7 +65,7 @@ import { getUserByWalletAddress } from "./db/users.js";
 import { getProviderProfileById } from "./db/providerProfiles.js";
 import { getSlotById } from "./db/availabilitySlots.js";
 import { listAdminDecisionAudit } from "./db/adminDecisionAudit.js";
-import { getCategoryById, getCategoryBySlug, insertCategory, updateCategoryVisibility } from "./db/categories.js";
+import { getCategoryById, getCategoryBySlug, insertCategorySync, updateCategoryVisibilitySync } from "./db/categories.js";
 import { RateUnavailableError, getTryRate } from "./services/rate.js";
 import type { Db } from "./db/client.js";
 import {
@@ -166,6 +166,14 @@ import {
   rescheduleLockedBooking,
 } from "./services/availability.js";
 import { EscrowApiError, EscrowConfigError, EscrowRequestError } from "./escrow/trustless-work/errors.js";
+import { runWithRequestId } from "./audit/requestContext.js";
+import {
+  appendAuditEntrySync,
+  AUDIT_TRAIL_PAGE_SIZE,
+  auditedTransaction,
+  getAuditHead,
+  listAuditTrailForBooking,
+} from "./db/auditLog.js";
 import { defaultEscrowAdapter } from "./escrow/trustless-work/client.js";
 import { realListEscrows, runReconcilerOnce, type ReconcilerDeps } from "./escrow/trustless-work/reconciler.js";
 import { TransactionStatusUnavailableError } from "./escrow/transaction-status.js";
@@ -511,6 +519,14 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     ...options.rateLimit,
   };
   applyRateLimits(app, rateLimit);
+
+  // Always generated here: a caller-supplied id would end up in a log that can
+  // never be edited.
+  app.use("*", (c, next) => {
+    const requestId = randomUUID();
+    c.header("X-Request-Id", requestId);
+    return runWithRequestId(requestId, next);
+  });
 
   app.get("/health", (c) => c.json({ status: "ok" }));
 
@@ -2623,6 +2639,46 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     return c.json({ audit: rows });
   });
 
+  /** The newest link of the audit chain. Noting it down somewhere outside this
+   * database is what later reveals a log that was cut short or replaced
+   * (`npm run -w backend audit:verify -- --expect <seq>:<hash>`). */
+  app.get("/admin/audit/head", requirePactlyAuth, requireAdmin, async (c) => {
+    return c.json({ head: (await getAuditHead(db)) ?? null });
+  });
+
+  /** One booking's full audit trail, oldest first. A cancelled hold's booking
+   * row is gone, but its entries are not, so an unknown id is an empty list. */
+  app.get("/admin/bookings/:id/audit", requirePactlyAuth, requireAdmin, async (c) => {
+    const { rows, nextAfter } = await auditTrailPage(c, c.req.param("id") ?? "");
+    return c.json({ entries: rows.map((row) => ({ ...row, detail: JSON.parse(row.detail) as unknown })), nextAfter });
+  });
+
+  /** What a party may see of the same trail: what happened and when, by which
+   * side, and the public transaction. Never a wallet, a request id or a
+   * detail. */
+  app.get("/bookings/:id/audit", requirePactlyAuth, async (c) => {
+    const bookingId = c.req.param("id") ?? "";
+    try {
+      await getBookingForClientOrProvider(db, bookingId, c.get("walletAddress"));
+    } catch (error) {
+      if (error instanceof BookingNotFoundError) {
+        return c.json({ code: "BOOKING_NOT_FOUND", message: error.message }, 404);
+      }
+      throw error;
+    }
+    const { rows, nextAfter } = await auditTrailPage(c, bookingId);
+    return c.json({
+      entries: rows.map(({ action, role, txHash, createdAt }) => ({ action, role, txHash, createdAt })),
+      nextAfter,
+    });
+  });
+
+  async function auditTrailPage(c: Context, bookingId: string) {
+    const after = Number(c.req.query("after") ?? "0");
+    const rows = await listAuditTrailForBooking(db, bookingId, Number.isSafeInteger(after) && after > 0 ? after : 0);
+    return { rows, nextAfter: rows.length === AUDIT_TRAIL_PAGE_SIZE ? rows.at(-1)!.seq : null };
+  }
+
   // Issue #264: every background job's lease and history -- registered
   // jobs that have never run are listed too, and rows left by a job since
   // removed from the code are flagged `registered: false`.
@@ -2687,7 +2743,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "note is required (use an empty string or null to clear it)." }, 400);
     }
     try {
-      const application = await setApplicationAdminNote(db, id, (body as { note: unknown }).note);
+      const application = await setApplicationAdminNote(db, id, (body as { note: unknown }).note, c.get("walletAddress"));
       return c.json({ application });
     } catch (error) {
       if (error instanceof ProviderApplicationNotFoundError) {
@@ -2706,9 +2762,8 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
   // ---------------------------------------------------------------------
   // Admin suspension: an approved shop can be taken out of discovery with
   // a reason and put back again. A pending application cannot be suspended
-  // (it is rejected instead); existing bookings are never touched. There is
-  // no audit log in this codebase, so nothing beyond the profile row itself
-  // is written here.
+  // (it is rejected instead); existing bookings are never touched. The
+  // audit chain records who did it and when; the reason stays on the profile.
   // ---------------------------------------------------------------------
 
   app.post("/admin/providers/:id/suspend", requirePactlyAuth, requireAdmin, async (c) => {
@@ -2718,7 +2773,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     const body = await c.req.json().catch(() => undefined);
     try {
-      const profile = await suspendProviderProfile(db, id, typeof body?.reason === "string" ? body.reason : "");
+      const profile = await suspendProviderProfile(db, id, typeof body?.reason === "string" ? body.reason : "", c.get("walletAddress"));
       return c.json({ profile });
     } catch (error) {
       if (error instanceof ProviderNotFoundError) {
@@ -2740,7 +2795,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "invalid_request", message: "provider id is required." }, 400);
     }
     try {
-      const profile = await unsuspendProviderProfile(db, id);
+      const profile = await unsuspendProviderProfile(db, id, c.get("walletAddress"));
       return c.json({ profile });
     } catch (error) {
       if (error instanceof ProviderNotFoundError) {
@@ -2968,9 +3023,16 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "DUPLICATE_SLUG", message: "A category with this slug already exists." }, 409);
     }
     
-    const { randomUUID } = await import("node:crypto");
     const id = randomUUID();
-    await insertCategory(db, { id, name, slug });
+    auditedTransaction(db, (tx) => {
+      insertCategorySync(tx, { id, name, slug });
+      appendAuditEntrySync(tx, {
+        actorWallet: c.get("walletAddress"),
+        role: "admin",
+        action: "admin.create-category",
+        target: { type: "category", id },
+      });
+    });
     // Return the category we just created
     return c.json({ category: { id, name, slug, visible: true, parentCategoryId: null } }, 201);
   });
@@ -2992,7 +3054,15 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       return c.json({ code: "CATEGORY_NOT_FOUND", message: "No category was found with that id." }, 404);
     }
     
-    await updateCategoryVisibility(db, id, visible);
+    auditedTransaction(db, (tx) => {
+      updateCategoryVisibilitySync(tx, id, visible);
+      appendAuditEntrySync(tx, {
+        actorWallet: c.get("walletAddress"),
+        role: "admin",
+        action: visible ? "admin.show-category" : "admin.hide-category",
+        target: { type: "category", id },
+      });
+    });
     const updated = await getCategoryById(db, id);
     return c.json({ category: updated });
   });
