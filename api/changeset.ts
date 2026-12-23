@@ -205,6 +205,13 @@ export function applyChangeset(theirsPath: string, changeset: Changeset): void {
 }
 
 /** JSON for a recorded outcome: bigints and blobs survive the round trip. */
+/** Which tables changed and how many rows, without any row data. */
+export function changesetSummary(changeset: Changeset): string {
+  return changeset.tables
+    .map((t) => `${t.table}(+${t.inserts.length} ~${t.updates.length} -${t.deletes.length})`)
+    .join(" ");
+}
+
 export function changesetToJson(changeset: Changeset): string {
   return JSON.stringify(changeset, (_key, value: unknown) => {
     if (typeof value === "bigint") return { $bigint: value.toString() };

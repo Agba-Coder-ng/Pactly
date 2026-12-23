@@ -44,9 +44,18 @@ interface BufferedResponse {
   body: Buffer;
 }
 
+/** Above Vercel's own request body limit, so a real request never hits it. */
+const MAX_BODY_BYTES = 5 * 1024 * 1024;
+
 async function readBody(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer));
+  let size = 0;
+  for await (const chunk of req) {
+    const buffer = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
+    size += buffer.length;
+    if (size > MAX_BODY_BYTES) throw new Error("request body too large");
+    chunks.push(buffer);
+  }
   return Buffer.concat(chunks);
 }
 
@@ -128,7 +137,7 @@ async function handle(store: ObjectStore, req: IncomingMessage, res: ServerRespo
             await runRunnerTicksOnce(database.db);
           }
           const root = new Hono();
-          root.route("/api", createApp(database.db));
+          root.route("/api", createApp(database.db, { passkeySponsorAvailable: false, walletLoginAvailable: false }));
           const response = await root.fetch(
             new Request(url, { method, headers, ...(body !== undefined ? { body: new Uint8Array(body) } : {}) }),
             // `getConnInfo` (rate limiting) reads the socket from here; the

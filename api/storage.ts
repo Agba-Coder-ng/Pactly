@@ -28,7 +28,7 @@ import { join } from "node:path";
 
 import Database from "better-sqlite3";
 
-import { applyChangeset, changesetToJson, diffDatabases, isEmptyChangeset, MergeConflictError, type Changeset } from "./changeset.js";
+import { applyChangeset, changesetSummary, changesetToJson, diffDatabases, isEmptyChangeset, MergeConflictError, type Changeset } from "./changeset.js";
 
 export { MergeConflictError } from "./changeset.js";
 
@@ -438,7 +438,9 @@ async function mergeRecordedChanges<T>(
       recordVersion = await recordOutcome(store, key, { ...record, status, ...(detail ? { detail } : {}) }, recordVersion);
     } catch (error) {
       // The store itself may be what failed: the log keeps the changes.
-      log(`[storage] ${describe}: could not record outcome (${(error as Error).message}): ${changesetToJson(changeset)}`);
+      // Table names and row counts only: the rows can hold sessions, tokens,
+      // emails and bank details, which never belong in a log line.
+      log(`[storage] ${describe}: could not record outcome (${(error as Error).message}): ${changesetSummary(changeset)}`);
     }
   };
   if (isEmptyChangeset(changeset)) return;

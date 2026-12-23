@@ -9,6 +9,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
 import { openDatabase, closeDatabase, type OpenDatabaseResult } from "../src/db/client.js";
+
+export type { OpenDatabaseResult };
 import { availabilitySlots, categories, type BalanceState } from "../src/db/schema.js";
 import { insertProviderProfile } from "../src/db/providerProfiles.js";
 import { insertBooking, setAnchorDeposit } from "../src/db/bookings.js";
@@ -118,6 +120,9 @@ export interface SeedBookingOptions {
   balanceState?: BalanceState;
   cancelDeadline?: number;
   slotStartsAt?: number;
+  /** `"none"` skips the completed anchor snapshot. A string is stored as
+   * `amount_in`. Omitted, the helper records a completed transfer. */
+  anchorDeposit?: string;
 }
 
 /** 32 lowercase hex characters -- the same shape `chain/client.ts`'s
@@ -176,6 +181,10 @@ export async function seedBooking(result: OpenDatabaseResult, options: SeedBooki
 export const USDC_READY_WALLET_DEPS: UsdcTrustlineDeps = {
   resolveUsdcAsset: async () => FAKE_USDC,
   hasTrustline: async () => true,
+  // A funded wallet: the lock path reads the balance with the trustline.
+  loadAccount: async () => ({
+    balances: [{ asset_type: "credit_alphanum4", asset_code: FAKE_USDC.code, asset_issuer: FAKE_USDC.issuer, balance: "100000.0000000" }],
+  }),
 };
 
 export const USDC_MISSING_WALLET_DEPS: UsdcTrustlineDeps = {
