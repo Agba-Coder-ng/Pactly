@@ -85,7 +85,10 @@ async function applyDepositStatus(
   booking: BookingRow,
   status: string,
   nowMs: number,
-  tx?: Pick<Sep6Transaction, "moreInfoUrl" | "amountIn" | "expiresAt">,
+  tx?: Pick<
+    Sep6Transaction,
+    "moreInfoUrl" | "expiresAt" | "amountIn" | "amountOut" | "amountFee" | "amountInAsset" | "amountOutAsset" | "amountFeeAsset"
+  >,
 ): Promise<void> {
   const nowSeconds = Math.floor(nowMs / 1000);
   const previous = booking.anchorDepositStatus;
@@ -96,7 +99,13 @@ async function applyDepositStatus(
     moreInfoUrl: tx?.moreInfoUrl ?? booking.anchorDepositMoreInfoUrl,
     bankDetailsJson: booking.anchorDepositBankDetails,
     expiresAt: Number.isFinite(expiresAt) ? expiresAt : booking.anchorDepositExpiresAt,
+    // Every recorded figure is carried over: the snapshot replaces them all.
     amountIn: tx?.amountIn ?? booking.anchorDepositAmountIn,
+    amountOut: tx?.amountOut ?? booking.anchorDepositAmountOut,
+    amountFee: tx?.amountFee ?? booking.anchorDepositAmountFee,
+    amountInAsset: tx?.amountInAsset ?? booking.anchorDepositAmountInAsset,
+    amountOutAsset: tx?.amountOutAsset ?? booking.anchorDepositAmountOutAsset,
+    amountFeeAsset: tx?.amountFeeAsset ?? booking.anchorDepositAmountFeeAsset,
     updatedAt: nowSeconds,
   });
   if (!stored) return;
