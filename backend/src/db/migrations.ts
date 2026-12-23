@@ -345,6 +345,9 @@ export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
   { name: "idx_webauthn_challenges_expires_at", sql: "ON webauthn_challenges(expires_at)" },
   // Admin audit log, newest first.
   { name: "idx_admin_decision_audit_decided_at", sql: "ON admin_decision_audit(decided_at DESC, id DESC)" },
+  // Issue #281: one booking's audit trail, and entries by transaction.
+  { name: "idx_audit_log_target", sql: "ON audit_log(target_type, target_id, seq)" },
+  { name: "idx_audit_log_tx_hash", sql: "ON audit_log(tx_hash) WHERE tx_hash IS NOT NULL" },
 ];
 
 /**
@@ -736,8 +739,6 @@ function createAuditLog(sqlite: Database): void {
           prev_hash TEXT NOT NULL,
           hash TEXT NOT NULL UNIQUE
         );
-        CREATE INDEX idx_audit_log_target ON audit_log(target_type, target_id, seq);
-        CREATE INDEX idx_audit_log_tx_hash ON audit_log(tx_hash) WHERE tx_hash IS NOT NULL;
         CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
           BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
         CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log

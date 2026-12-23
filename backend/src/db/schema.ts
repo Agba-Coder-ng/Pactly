@@ -916,7 +916,10 @@ export const auditLog = sqliteTable("audit_log", {
   detail: text("detail").notNull(),
   prevHash: text("prev_hash").notNull(),
   hash: text("hash").notNull().unique(),
-});
+}, (table) => [
+  index("idx_audit_log_target").on(table.targetType, table.targetId, table.seq),
+  index("idx_audit_log_tx_hash").on(table.txHash).where(sql`tx_hash IS NOT NULL`),
+]);
 
 export const escrowDisputeOpenings = sqliteTable("escrow_dispute_openings", {
   bookingId: text("booking_id").primaryKey(),
