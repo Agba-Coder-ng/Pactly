@@ -10,6 +10,8 @@ export interface IdempotencyOptions {
   retentionSeconds?: number;
 }
 
+const RETRYABLE_STATUSES = new Set([401, 403, 408, 429]);
+
 /** The claim insert is atomic across requests and processes sharing SQLite. */
 export function idempotencyMiddleware(db: Db, options: IdempotencyOptions = {}): MiddlewareHandler<{ Variables: { walletAddress: string } }> {
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
@@ -42,7 +44,9 @@ export function idempotencyMiddleware(db: Db, options: IdempotencyOptions = {}):
 
     try {
       await next();
-      if (c.res.status >= 500) {
+      // Server errors and refusals that a retry can clear (auth, a stale
+      // assertion, rate limiting) release the key instead of being replayed.
+      if (c.res.status >= 500 || RETRYABLE_STATUSES.has(c.res.status)) {
         db.delete(idempotencyResponses).where(and(eq(idempotencyResponses.walletAddress, walletAddress), eq(idempotencyResponses.key, key))).run();
       } else {
         const responseBody = await c.res.clone().text();

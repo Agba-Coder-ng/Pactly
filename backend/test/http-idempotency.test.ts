@@ -120,6 +120,27 @@ test("5xx and thrown handlers release the claim for a later retry", async () => 
   } finally { closeDatabase(result); }
 });
 
+test("retryable refusals (401, 403, 408, 429) release the claim instead of being replayed", async () => {
+  const result = openTestDatabase();
+  const app = new Hono<{ Variables: { walletAddress: string } }>();
+  let calls = 0;
+  app.use("*", async (c, next) => { c.set("walletAddress", "wallet-a"); await next(); });
+  app.post("/pay", idempotencyMiddleware(result.db), (c) => {
+    calls += 1;
+    if (calls === 1) return c.json({ code: "ASSERTION_STALE", message: "confirm again" }, 403);
+    if (calls === 2) return c.json({ code: "RATE_LIMITED", message: "slow down" }, 429);
+    return c.json({ call: calls }, 201);
+  });
+  try {
+    const send = () => app.request("/pay", { method: "POST", headers: { "Idempotency-Key": "action-1" } });
+    assert.equal((await send()).status, 403);
+    assert.equal((await send()).status, 429);
+    assert.deepEqual(await (await send()).json(), { call: 3 });
+    assert.deepEqual(await (await send()).json(), { call: 3 });
+    assert.equal(calls, 3);
+  } finally { closeDatabase(result); }
+});
+
 test("completed responses expire and are purged, allowing key reuse", async () => {
   const f = fixture();
   try {
