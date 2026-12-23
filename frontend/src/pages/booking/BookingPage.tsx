@@ -1007,9 +1007,12 @@ export function BookingPage() {
         setLocalNotice("Getting your account ready did not finish. Try again.");
         return;
       }
-      setLocalDeposit(opened);
-      if (opened.holdExpiresAt) {
-        setHold((current) => (current ? { ...current, holdExpiresAt: opened.holdExpiresAt ?? current.holdExpiresAt } : current));
+      // Capture in a const so the narrowing above holds (opened is assigned
+      // inside the pipeline closure).
+      const openedDeposit = opened;
+      setLocalDeposit(openedDeposit);
+      if (openedDeposit.holdExpiresAt) {
+        setHold((current) => (current ? { ...current, holdExpiresAt: openedDeposit.holdExpiresAt ?? current.holdExpiresAt } : current));
       }
       return;
     }
