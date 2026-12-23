@@ -1640,7 +1640,14 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
           {
             code: "SHORT_DEPOSIT",
             message: error.message,
-            details: { receivedAmount: error.receivedAmount, requiredAmount: error.requiredAmount, asset: error.asset },
+            details: {
+              receivedAmount: error.receivedAmount,
+              requiredAmount: error.requiredAmount,
+              asset: error.asset,
+              fiatAmount: error.fiatAmount,
+              fiatAsset: error.fiatAsset,
+              creditedAmount: error.creditedAmount,
+            },
           },
           409,
         );

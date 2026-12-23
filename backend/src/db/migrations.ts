@@ -640,6 +640,21 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_in")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_in TEXT`);
   }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_out")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_out TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_fee")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_fee TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_in_asset")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_in_asset TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_out_asset")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_out_asset TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "anchor_deposit_amount_fee_asset")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_amount_fee_asset TEXT`);
+  }
   if (!hasColumn(sqlite, "bookings", "anchor_deposit_updated_at")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN anchor_deposit_updated_at INTEGER`);
   }

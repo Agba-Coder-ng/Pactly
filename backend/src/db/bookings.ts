@@ -208,6 +208,27 @@ export function deleteUnlockedHoldSync(
  * released or refunded is not "holding" anything anymore and never counts
  * here, regardless of how many of those a wallet has accumulated over
  * time. */
+/** Other holds of this client that still reserve a deposit in the wallet:
+ * escrow not started, not declined, and the hold clock has not passed.
+ * The booking being locked is excluded by the caller. */
+export async function listOpenHoldsForClient(
+  db: Db,
+  clientWalletAddress: string,
+  now: number,
+): Promise<BookingRow[]> {
+  return db
+    .select()
+    .from(bookings)
+    .where(
+      and(
+        eq(bookings.clientWalletAddress, clientWalletAddress),
+        isNull(bookings.escrowState),
+        isNull(bookings.declinedAt),
+        or(isNull(bookings.holdExpiresAt), gte(bookings.holdExpiresAt, now)),
+      ),
+    );
+}
+
 export async function countPendingHoldsForWallet(db: Db, clientWalletAddress: string, now: number): Promise<number> {
   const rows = await db
     .select({ id: bookings.id })
@@ -1128,6 +1149,11 @@ export interface AnchorDepositSnapshot {
   bankDetailsJson?: string | null;
   expiresAt?: number | null;
   amountIn?: string | null;
+  amountOut?: string | null;
+  amountFee?: string | null;
+  amountInAsset?: string | null;
+  amountOutAsset?: string | null;
+  amountFeeAsset?: string | null;
   updatedAt: number;
 }
 
@@ -1148,6 +1174,11 @@ export async function setAnchorDeposit(db: Db, bookingId: string, snapshot: Anch
       anchorDepositBankDetails: snapshot.bankDetailsJson ?? null,
       anchorDepositExpiresAt: snapshot.expiresAt ?? null,
       anchorDepositAmountIn: snapshot.amountIn ?? null,
+      anchorDepositAmountOut: snapshot.amountOut ?? null,
+      anchorDepositAmountFee: snapshot.amountFee ?? null,
+      anchorDepositAmountInAsset: snapshot.amountInAsset ?? null,
+      anchorDepositAmountOutAsset: snapshot.amountOutAsset ?? null,
+      anchorDepositAmountFeeAsset: snapshot.amountFeeAsset ?? null,
       anchorDepositUpdatedAt: snapshot.updatedAt,
     })
     .where(
