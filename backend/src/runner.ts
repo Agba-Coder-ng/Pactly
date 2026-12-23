@@ -63,6 +63,25 @@ async function runLiveTtlKeeper(db: Db, log: (message: string) => void): Promise
   });
 }
 
+/** Issue #226: the native contract's event worker and its reconciler
+ * against contract storage. Imported lazily: both talk to the RPC. */
+async function runLiveEventWorker(db: Db, log: (message: string) => void): Promise<void> {
+  const { runEventWorkerOnce } = await import("./chain/event-worker.js");
+  const { realFetchEvents } = await import("./chain/events.js");
+  await runEventWorkerOnce({ db, fetchEvents: realFetchEvents(), log });
+}
+
+async function runLiveNativeReconciler(db: Db, log: (message: string) => void): Promise<void> {
+  const { runNativeReconcilerOnce } = await import("./chain/reconciler.js");
+  const { liveReadNativeBookings } = await import("./chain/reconciler-live.js");
+  await runNativeReconcilerOnce({
+    db,
+    nativeContractId: config.escrowContractId,
+    readBookings: liveReadNativeBookings(config.escrowContractId),
+    log,
+  });
+}
+
 export interface StartRunnerOptions {
   log?: (message: string) => void;
   reconcilerIntervalMs?: number;
@@ -89,6 +108,11 @@ export interface StartRunnerOptions {
   bookingId?: string;
   /** Skip the Trustless Work reconcile (breaker open, or min interval). */
   skipReconcile?: boolean;
+  eventWorkerIntervalMs?: number;
+  nativeReconcilerIntervalMs?: number;
+  /** Replace the chain passes themselves (tests only). */
+  runEventWorker?: () => Promise<void>;
+  runNativeReconciler?: () => Promise<void>;
   /** Replaces the registry's jobs (tests only: the registry is the one
    * place real jobs are declared). */
   jobs?: JobDefinition[];
@@ -208,6 +232,12 @@ function resolveRegistryJobs(db: Db, options: StartRunnerOptions, log: (message:
       runTtlKeeper: options.runTtlKeeper ?? (() => runLiveTtlKeeper(db, log)),
       ...(options.bookingId !== undefined ? { bookingId: options.bookingId } : {}),
       ...(options.skipReconcile !== undefined ? { skipReconcile: options.skipReconcile } : {}),
+      ...(options.eventWorkerIntervalMs !== undefined ? { eventWorkerIntervalMs: options.eventWorkerIntervalMs } : {}),
+      ...(options.nativeReconcilerIntervalMs !== undefined ? { nativeReconcilerIntervalMs: options.nativeReconcilerIntervalMs } : {}),
+      // Only the native adapter has a Pactly contract to read.
+      nativeContractId: config.escrowProvider === "native" ? config.escrowContractId : "",
+      runEventWorker: options.runEventWorker ?? (() => runLiveEventWorker(db, log)),
+      runNativeReconciler: options.runNativeReconciler ?? (() => runLiveNativeReconciler(db, log)),
     })
   );
 }

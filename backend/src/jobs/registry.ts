@@ -58,13 +58,16 @@ export interface JobDefinition {
 
 /** The names of every job {@link buildJobRegistry} declares -- what the
  * admin listing reports as registered. */
-export const JOB_NAMES = ["reconciler", "hold-expiry", "anchor-poll", "ttl-keeper"] as const;
+export const JOB_NAMES = ["reconciler", "hold-expiry", "anchor-poll", "ttl-keeper", "event-worker", "native-reconciler"] as const;
 export type JobName = (typeof JOB_NAMES)[number];
 
 export const RECONCILER_INTERVAL_MS = 15_000;
 export const HOLD_EXPIRY_INTERVAL_MS = 30_000;
 export const ANCHOR_POLL_INTERVAL_MS = 15_000;
 export const TTL_KEEPER_INTERVAL_MS = 60_000;
+/** Event worker cadence. The native reconciler runs slower than this. */
+export const EVENT_WORKER_INTERVAL_MS = 15_000;
+export const NATIVE_RECONCILER_INTERVAL_MS = 60_000;
 
 export interface JobRegistryDeps {
   db: Db;
@@ -86,6 +89,12 @@ export interface JobRegistryDeps {
   bookingId?: string;
   /** Skip the Trustless Work reconcile (breaker open, or min interval). */
   skipReconcile?: boolean;
+  eventWorkerIntervalMs?: number;
+  nativeReconcilerIntervalMs?: number;
+  /** The native escrow contract; empty leaves both chain jobs idle. */
+  nativeContractId?: string;
+  runEventWorker?: () => Promise<void>;
+  runNativeReconciler?: () => Promise<void>;
 }
 
 function definition(name: JobName, intervalMs: number, timeoutMs: number, run: JobDefinition["run"]): JobDefinition {
@@ -181,5 +190,31 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
     await deps.runTtlKeeper();
   });
 
-  return [reconciler, holdExpiry, anchorPoll, ttlKeeper];
+
+  const eventWorker = definition("event-worker", deps.eventWorkerIntervalMs ?? EVENT_WORKER_INTERVAL_MS, 60_000, async (context) => {
+    if (!deps.nativeContractId || !deps.runEventWorker) return;
+    context.assertLease();
+    await deps.runEventWorker();
+  });
+
+  let warnedNativeSkipped = false;
+  const nativeReconciler = definition(
+    "native-reconciler",
+    deps.nativeReconcilerIntervalMs ?? NATIVE_RECONCILER_INTERVAL_MS,
+    2 * 60_000,
+    async (context) => {
+      if (!deps.nativeContractId || !deps.runNativeReconciler) {
+        if (!warnedNativeSkipped) {
+          log("[runner] native reconciler tick skipped: ESCROW_PROVIDER is not native or ESCROW_CONTRACT_ID is empty");
+          warnedNativeSkipped = true;
+        }
+        return;
+      }
+      warnedNativeSkipped = false;
+      context.assertLease();
+      await deps.runNativeReconciler();
+    },
+  );
+
+  return [reconciler, holdExpiry, anchorPoll, ttlKeeper, eventWorker, nativeReconciler];
 }

@@ -412,6 +412,11 @@ export interface CreateAppOptions {
   reconcilerListEscrows?: ReconcilerDeps["listEscrows"];
   /** Overrides the platform-role check for manual reconcile tests. */
   reconcilerPlatformAddress?: string;
+  /** Native contract id used to dispatch the manual reconcile route.
+   * Defaults to `ESCROW_CONTRACT_ID`. */
+  nativeContractId?: string;
+  /** Overrides the native reconciler's batch getter for route tests. */
+  nativeReconcilerRead?: import("./chain/reconciler.js").ReadNativeBookings;
   /** Story 3.7: overrides `POST /bookings/:id/balance/pay`'s own network
    * seams (how the client's account is loaded, how the USDC asset is
    * resolved) -- same "inject the network access" discipline as
@@ -1891,15 +1896,28 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
         );
       }
 
-      await runReconcilerOnce({
-        db,
-        bookingId,
-        now,
-        listEscrows: options.reconcilerListEscrows ?? realListEscrows(),
-        ...(options.reconcilerPlatformAddress !== undefined
-          ? { platformAddress: options.reconcilerPlatformAddress }
-          : {}),
-      });
+      const nativeContractId = options.nativeContractId ?? config.escrowContractId;
+      if (nativeContractId && booking.escrowContractId === nativeContractId) {
+        const { runNativeReconcilerOnce } = await import("./chain/reconciler.js");
+        const { liveReadNativeBookings } = await import("./chain/reconciler-live.js");
+        await runNativeReconcilerOnce({
+          db,
+          bookingId,
+          now,
+          nativeContractId,
+          readBookings: options.nativeReconcilerRead ?? liveReadNativeBookings(nativeContractId),
+        });
+      } else {
+        await runReconcilerOnce({
+          db,
+          bookingId,
+          now,
+          listEscrows: options.reconcilerListEscrows ?? realListEscrows(),
+          ...(options.reconcilerPlatformAddress !== undefined
+            ? { platformAddress: options.reconcilerPlatformAddress }
+            : {}),
+        });
+      }
       return c.json(await getBookingView(db, bookingId, c.get("walletAddress"), now));
     } catch (error) {
       if (error instanceof BookingNotFoundError) {
