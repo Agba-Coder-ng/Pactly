@@ -23,6 +23,8 @@ import {
   beginMoneyAssertion,
   finishMoneyAssertion,
   requireFreshAssertion,
+  ASSERTION_HEADER,
+  verifyMoneyAssertionToken,
   PasskeyNotRegisteredError,
 } from "./auth/assertion.js";
 import {
@@ -57,6 +59,7 @@ import { beginWalletLogin, finishWalletLogin, WalletLoginError, type WalletLogin
 import { AccountFundingError, InvalidXdrError, NoCustodialAccountError } from "./custodial/errors.js";
 import { ensureAccountReady, ensureAccountReadyInBackground, type EnsureAccountReadyDeps } from "./custodial/funding.js";
 import { signXdrForWallet } from "./custodial/keys.js";
+import { classifySigningRequest, SigningPolicyError } from "./custodial/signingPolicy.js";
 import { getUserByWalletAddress } from "./db/users.js";
 import { getProviderProfileById } from "./db/providerProfiles.js";
 import { getSlotById } from "./db/availabilitySlots.js";
@@ -184,7 +187,7 @@ import {
 } from "./services/bookingsExport.js";
 import { config } from "./config.js";
 import { applyRateLimits, clientIp, defaultRateLimitStore, type RateLimitSettings } from "./http/rateLimit.js";
-import { DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
+import { custodialSignatureAudit, DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
 import { listEscrowEventsForParties } from "./db/escrowEvents.js";
 
 import {
@@ -764,16 +767,47 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * one place a user's secret is ever used, and only for the wallet the
    * JWT names (there is no wallet field in the body to substitute). */
   app.post("/me/sign", requirePactlyAuth, async (c) => {
+    const walletAddress = c.get("walletAddress");
+    const now = options.rateLimit?.now?.() ?? Date.now();
+    const limit = (options.rateLimit?.store ?? defaultRateLimitStore).hit(`custodial-sign:${walletAddress}`, 60_000, now);
+    if (limit.count > 30) {
+      c.header("Retry-After", String(Math.ceil((limit.resetAtMs - now) / 1_000)));
+      return c.json({ code: "SIGNING_RATE_LIMITED", message: "Too many signing requests. Try again shortly." }, 429);
+    }
     const body = await c.req.json().catch(() => undefined);
     const unsignedXdr = typeof body?.unsignedXdr === "string" ? body.unsignedXdr : undefined;
-    const passkeyContractId = typeof body?.passkeyContractId === "string" ? body.passkeyContractId : undefined;
-    if (!unsignedXdr) {
-      return c.json({ code: "invalid_request", message: "unsignedXdr is required." }, 400);
+    if (!unsignedXdr || unsignedXdr.length > 100_000) {
+      return c.json({ code: "invalid_request", message: "A valid unsignedXdr is required." }, 400);
+    }
+    if (body.passkeyContractId !== undefined && typeof body.passkeyContractId !== "string") {
+      return c.json({ code: "invalid_request", message: "Invalid passkey contract ID." }, 400);
+    }
+    const passkeyContractId = body.passkeyContractId as string | undefined;
+    if (!passkeyContractId && !(await getUserByWalletAddress(db, walletAddress))) {
+      return c.json({ code: "NO_CUSTODIAL_ACCOUNT", message: "No Pactly account holds this wallet." }, 404);
     }
     try {
-      const signedXdr = await signXdrForWallet(db, c.get("walletAddress"), unsignedXdr, { passkeyContractId });
+      const decision = await classifySigningRequest(
+        db, walletAddress, unsignedXdr, passkeyContractId, localDepositDeps.tomlFetch ?? localDepositDeps.fetchImpl,
+      );
+      if (decision.freshAssertion) {
+        const token = c.req.header(ASSERTION_HEADER);
+        if (!token) return c.json({ code: "ASSERTION_REQUIRED", message: "Confirm this action with your passkey." }, 403);
+        const assertion = await verifyMoneyAssertionToken(token).catch(() => null);
+        if (assertion?.walletAddress !== walletAddress) {
+          return c.json({ code: "ASSERTION_STALE", message: "Confirm again to continue." }, 403);
+        }
+      }
+      const signedXdr = await signXdrForWallet(db, walletAddress, unsignedXdr, { passkeyContractId });
+      await db.insert(custodialSignatureAudit).values({
+        id: randomUUID(), walletAddress, classification: decision.classification,
+        transactionHash: decision.hash, signedAt: Math.floor(Date.now() / 1000),
+      }).run();
       return c.json({ signedXdr });
     } catch (error) {
+      if (error instanceof SigningPolicyError) {
+        return c.json({ code: error.code, message: error.message }, 403);
+      }
       if (error instanceof NoCustodialAccountError) {
         return c.json({ code: "NO_CUSTODIAL_ACCOUNT", message: error.message }, 404);
       }

@@ -80,7 +80,7 @@ export function decryptSecret(encoded: string): string {
  * {@link InvalidXdrError}. Both plain and fee-bump envelopes are accepted --
  * `TransactionBuilder.fromXDR` returns whichever the XDR is, and both
  * expose the same `sign(...)`/`toXDR()` surface. */
-function parseEnvelope(unsignedXdr: string): Transaction | FeeBumpTransaction {
+export function parseEnvelope(unsignedXdr: string): Transaction | FeeBumpTransaction {
   try {
     const parsed = TransactionBuilder.fromXDR(unsignedXdr, config.stellarNetworkPassphrase);
     if (parsed instanceof Transaction || parsed instanceof FeeBumpTransaction) {

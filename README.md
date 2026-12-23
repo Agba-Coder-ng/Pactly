@@ -124,6 +124,14 @@ npm run -w backend audit:verify -- --expect <seq>:<hash>       # also detects a 
 
 The command exits with 1 and names the first broken entry. A log that lost its newest entries, for example after restoring a backup, still looks intact on its own. Note down `GET /admin/audit/head` somewhere outside the database from time to time and pass it as `--expect`.
 
+#### End-to-end tests of the escrow contract
+
+```bash
+npm run e2e                 # needs Docker or Podman running, and Rust
+```
+
+This builds `contracts/escrow/`, deploys it with a test token to a throwaway Stellar network in a container, and runs the tests in `backend/e2e/` against it. It never touches testnet and needs no `.env`. Without a running container runtime it prints that it was skipped and exits successfully. The first run downloads the network image.
+
 #### Without a Trustless Work key
 
 ```bash

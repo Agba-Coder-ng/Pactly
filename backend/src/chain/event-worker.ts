@@ -24,10 +24,14 @@ import type { ChainEvent, EventName, FetchEvents } from "./events.js";
  * verified-session counter (on `released` alone) and provider-cancellation
  * counter (on `cancelled` alone) can later tell them apart (AD-4).
  */
-export function escrowStateForEvent(eventType: EventName): EscrowState {
+export function escrowStateForEvent(eventType: EventName, amount = "0"): EscrowState {
   switch (eventType) {
     case "locked":
+    case "dispute_opened":
+    case "dispute_withdrawn":
       return "locked";
+    case "dispute_resolved":
+      return amount === "0" ? "refunded" : "released";
     case "released":
     case "forfeited":
       return "released";
@@ -81,7 +85,7 @@ export async function processEvent(
       processedAt: Date.now(),
     });
     if (inserted && booking) {
-      updateEscrowState(tx, event.bookingId, escrowStateForEvent(event.eventType));
+      updateEscrowState(tx, event.bookingId, escrowStateForEvent(event.eventType, event.amount));
       // Issue #2: only a genuine `released` event counts as a verified
       // session -- `forfeited` (also mapped to `released`) is a no-show
       // outcome, not a completed appointment. The booking-level marker keeps
