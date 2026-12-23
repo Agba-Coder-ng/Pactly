@@ -35,6 +35,9 @@ export interface JobContext {
   /** Throws {@link LeaseLostError} if the lease was lost (taken over after
    * expiry, or this run timed out). Call it right before writing. */
   assertLease(): void;
+  /** Throws {@link LeaseLostError} if this run should stop -- the lease was
+   * lost or the run was aborted -- before it writes anything. */
+  assertNotStopping(): void;
   /** Aborted when the lease is lost or the run times out. */
   signal: AbortSignal;
   /** Epoch ms when this run started. */
