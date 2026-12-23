@@ -11,6 +11,7 @@ import type { ListEscrowsParams, ListEscrowsResponse } from "@trustless-work/esc
 import type { Db } from "../db/client.js";
 import { runReconcilerOnce } from "../escrow/trustless-work/reconciler.js";
 import { purgeRotatedRenewals, revokeIdlePactlySessions } from "../auth/sessions.js";
+import { purgeExpiredIdempotencyResponses } from "../http/idempotency.js";
 import { expireHolds } from "../services/booking.js";
 
 /** Thrown by {@link JobContext.assertLease} once the job's lease is gone:
@@ -121,6 +122,7 @@ export function buildJobRegistry(deps: JobRegistryDeps): JobDefinition[] {
     expireHolds(db, Math.floor(Date.now() / 1000), log);
     revokeIdlePactlySessions(db);
     purgeRotatedRenewals(db);
+    purgeExpiredIdempotencyResponses(db);
   });
 
   return [reconciler, holdExpiry];

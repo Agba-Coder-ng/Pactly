@@ -16,7 +16,7 @@ import { Account, Keypair, rpc } from "@stellar/stellar-sdk";
 import { createApp } from "../src/app.js";
 import { issuePactlyJwt } from "../src/auth/challenge.js";
 import { replaceFutureSlots } from "../src/db/availabilitySlots.js";
-import { updateEscrowContractId, updateEscrowState } from "../src/db/bookings.js";
+import { getBookingById, updateEscrowContractId, updateEscrowState } from "../src/db/bookings.js";
 import { holdSlot } from "../src/services/booking.js";
 import { closeDatabase, openTestDatabase, seedProviderProfile } from "./helpers.js";
 
@@ -63,6 +63,40 @@ test("POST /bookings/:id/balance/pay returns 200 with an unsigned XDR for the bo
     assert.equal(response.status, 200);
     const body = (await response.json()) as { unsignedXdr: string };
     assert.ok(body.unsignedXdr.length > 0);
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a repeated balance pay key replays the envelope without replacing the built hash", async () => {
+  const result = openTestDatabase();
+  try {
+    const { bookingId, clientWalletAddress } = await seedLockedBooking(result);
+    let accountLoads = 0;
+    const app = createApp(result.db, {
+      buildBalancePaymentDeps: {
+        resolveUsdcAsset: FAKE_USDC_DEPS.resolveUsdcAsset,
+        getAccount: async (publicKey) => new Account(publicKey, String(++accountLoads)),
+      },
+    });
+    const path = `/bookings/${bookingId}/balance/pay`;
+    const send = async () => app.request(path, {
+      method: "POST",
+      headers: { ...await authHeader(clientWalletAddress), "Idempotency-Key": "balance-pay-action" },
+    });
+    const first = await send();
+    const firstBody = await first.text();
+    const builtHash = (await getBookingById(result.db, bookingId))?.balancePaymentBuiltHash;
+    assert.equal(first.status, 200);
+    assert.ok(builtHash);
+
+    // The authorization header is issued afresh for the retry; the wallet
+    // identity, not the JWT bytes, is the idempotency scope.
+    const replay = await send();
+    assert.equal(replay.status, 200);
+    assert.equal(await replay.text(), firstBody);
+    assert.equal((await getBookingById(result.db, bookingId))?.balancePaymentBuiltHash, builtHash);
+    assert.equal(accountLoads, 1);
   } finally {
     closeDatabase(result);
   }

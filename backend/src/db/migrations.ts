@@ -12,6 +12,27 @@
 import type { Database } from "better-sqlite3";
 
 const STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS idempotency_responses (
+    wallet_address TEXT NOT NULL,
+    key TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    status INTEGER,
+    response_body TEXT,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (wallet_address, key)
+  )`,
+  `CREATE TABLE IF NOT EXISTS sponsor_submissions (
+    id TEXT PRIMARY KEY,
+    day TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    caller TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    reserved_fee INTEGER NOT NULL,
+    charged_fee INTEGER,
+    state TEXT NOT NULL DEFAULT 'pending'
+  )`,
   `CREATE TABLE IF NOT EXISTS wallet_login_failures (
     bucket TEXT PRIMARY KEY,
     count INTEGER NOT NULL,
@@ -371,6 +392,10 @@ export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
   { name: "idx_admin_decision_audit_decided_at", sql: "ON admin_decision_audit(decided_at DESC, id DESC)" },
   // Issue #237: a wallet's sessions, for the device list.
   { name: "idx_pactly_sessions_wallet", sql: "ON pactly_sessions(wallet_address)" },
+  // Issue #229: the purge of expired idempotency responses.
+  { name: "idx_idempotency_responses_expires_at", sql: "ON idempotency_responses(expires_at)" },
+  // Issue #286: the daily sponsorship budget sum.
+  { name: "idx_sponsor_submissions_day", sql: "ON sponsor_submissions(day)" },
 ];
 
 /**
