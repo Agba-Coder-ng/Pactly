@@ -205,7 +205,7 @@ function maintenanceJobs(maintenance: RunnerMaintenanceOptions | undefined, log:
 
 export interface RunnerHandle {
   /** Stops scheduling and resolves once any job that is running right now
-   * has finished or reached its timeout. Its leases are released. */
+   * has finished, reached its next batch boundary or timed out. Its leases are released. */
   stop: () => Promise<void>;
 }
 
@@ -263,10 +263,10 @@ function schedulerOptions(options: StartRunnerOptions, log: (message: string) =>
 export function startRunner(db: Db, options: StartRunnerOptions = {}): RunnerHandle {
   const log = options.log ?? defaultLog;
   const jobs = resolveJobs(db, options, log);
-  const scheduler = schedulerOptions(options, log);
+  let stopped = false;
+  const scheduler: SchedulerOptions = { ...schedulerOptions(options, log), isStopping: () => stopped };
   const timers = new Map<string, NodeJS.Timeout>();
   const running = new Set<Promise<void>>();
-  let stopped = false;
 
   function schedule(job: JobDefinition, delayMs: number, localFailures: number): void {
     if (stopped) return;

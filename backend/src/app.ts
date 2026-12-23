@@ -461,6 +461,9 @@ export interface CreateAppOptions {
    * `config` and share one process-wide store. A test passes its own
    * `store`/`now` so counts never leak between tests. */
   rateLimit?: Partial<RateLimitSettings>;
+  /** Issue #331: once this returns `true`, every request -- `/health`
+   * included -- is answered 503 with `Retry-After`. */
+  isShuttingDown?: () => boolean;
   idempotency?: IdempotencyOptions;
   /** Snapshot-based adapters cannot serialize a shared sponsorship budget. */
   passkeySponsorAvailable?: boolean;
@@ -480,6 +483,10 @@ function servedOverHttps(c: Context, trustProxy: boolean): boolean {
   }
   return new URL(c.req.url).protocol === "https:";
 }
+
+/** Seconds a client should wait before retrying a request refused during
+ * shutdown: about how long a restart takes. */
+const SHUTDOWN_RETRY_AFTER_SECONDS = 10;
 
 export function createApp(db: Db, options: CreateAppOptions = {}): App {
   bindTrustlessWorkCircuit(db);
@@ -526,6 +533,15 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   app.onError((error, c) => {
     console.error("[app] unhandled error", error);
     return c.json({ code: "internal_error", message: "Something went wrong. Please try again." }, 500);
+  });
+
+  // Refuses work the process may not live long enough to finish. Requests
+  // already past this point are waited for before the database closes.
+  app.use("*", async (c, next) => {
+    if (!options.isShuttingDown?.()) return next();
+    c.header("Retry-After", String(SHUTDOWN_RETRY_AFTER_SECONDS));
+    if (c.req.path === "/health") return c.json({ status: "shutting_down" }, 503);
+    return c.json({ code: "SHUTTING_DOWN", message: "Pactly is restarting. Please try again in a moment." }, 503);
   });
 
   // Per-IP limits on discovery reads and booking routes (429 + Retry-After,
