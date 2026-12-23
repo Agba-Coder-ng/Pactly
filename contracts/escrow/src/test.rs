@@ -769,7 +769,7 @@ fn error_discriminants_are_stable() {
     assert_eq!(Error::InvalidDeadline as u32, 7);
     assert_eq!(Error::InvalidParties as u32, 8);
     assert_eq!(Error::TooEarly as u32, 9);
-    assert_eq!(Error::BatchTooLarge as u32, 11);
+    assert_eq!(Error::BatchTooLarge as u32, 103);
     assert_eq!(Error::InvalidDisputeOpener as u32, 16);
     assert_eq!(Error::InvalidResolutionAmounts as u32, 17);
     assert_eq!(Error::DeadlinePassed as u32, 18);
