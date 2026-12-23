@@ -448,6 +448,21 @@ As required by the hackathon, planning and delivery were run with BMAD Method sk
 | bmad-correct-course | `.claude/skills/bmad-correct-course/SKILL.md` |
 | bmad-retrospective | `.claude/skills/bmad-retrospective/SKILL.md` |
 
+### Passkey wallet fee sponsorship
+
+The Node API uses a dedicated payer, validates each authorized operation, and
+records a fee reservation in SQLite before submitting it. Set
+`PASSKEY_SPONSOR_MAX_FEE` and `PASSKEY_SPONSOR_DAILY_BUDGET` in stroops.
+The budget day uses UTC. The ledger records pending submissions conservatively
+until RPC reports their final fee. Deployments are throttled by IP and
+authenticated calls by wallet. Only the configured deployer and wallet Wasm
+are accepted. Set `PASSKEY_SPONSORED_CALLS` to exact `contract:method` pairs for
+any other Pactly calls you want to sponsor.
+
+The Vercel snapshot adapter has no transactional shared balance and returns
+sponsorship unavailable. Run the sponsorship endpoint on the Node backend
+with persistent SQLite. External relayer fee calculation is outside the
+backend's reservation and is no longer used by this endpoint.
 Passkey Kit sign-in uses `/auth/passkey-kit/session/options` followed by
 `/auth/passkey-kit/session/verify`. Configure `PACTLY_RP_ID` and
 `PACTLY_RP_ORIGIN` for the browser origin, and `PASSKEY_WALLET_WASM_HASH`

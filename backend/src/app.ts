@@ -55,6 +55,7 @@ import {
   PasskeyKitSubmitError,
   submitPasskeyKitXdr,
 } from "./auth/passkeyKit.js";
+import { classifySponsoredCall, SponsorPolicyError } from "./auth/sponsorPolicy.js";
 import { beginWalletLogin, finishWalletLogin, WalletLoginError, type WalletLoginDeps } from "./auth/walletLogin.js";
 import { AccountFundingError, InvalidXdrError, NoCustodialAccountError } from "./custodial/errors.js";
 import { ensureAccountReady, ensureAccountReadyInBackground, type EnsureAccountReadyDeps } from "./custodial/funding.js";
@@ -186,7 +187,8 @@ import {
   parseExportRange,
 } from "./services/bookingsExport.js";
 import { config } from "./config.js";
-import { applyRateLimits, clientIp, defaultRateLimitStore, type RateLimitSettings } from "./http/rateLimit.js";
+import { applyRateLimits, clientIp, defaultRateLimitStore, sponsorshipLimit, SPONSOR_PATH, type RateLimitSettings } from "./http/rateLimit.js";
+import { idempotencyMiddleware, type IdempotencyOptions } from "./http/idempotency.js";
 import { custodialSignatureAudit, DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
 import { listEscrowEventsForParties } from "./db/escrowEvents.js";
 
@@ -443,6 +445,10 @@ export interface CreateAppOptions {
    * `config` and share one process-wide store. A test passes its own
    * `store`/`now` so counts never leak between tests. */
   rateLimit?: Partial<RateLimitSettings>;
+  idempotency?: IdempotencyOptions;
+  /** Snapshot-based adapters cannot serialize a shared sponsorship budget. */
+  passkeySponsorAvailable?: boolean;
+  submitSponsoredWallet?: typeof submitPasskeyKitXdr;
   walletLoginDeps?: WalletLoginDeps;
   walletLoginAvailable?: boolean;
 }
@@ -465,6 +471,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     fetchImpl: options.cashOutDeps?.fetchImpl ?? localDepositDeps.fetchImpl,
   };
   const usdcTrustlineDeps = options.usdcTrustlineDeps ?? {};
+  const idempotency = idempotencyMiddleware(db, { retentionSeconds: config.idempotencyRetentionSeconds, ...options.idempotency });
 
   // Security headers middleware -- sets three API headers (AC1) and ensures
   // no wildcard CORS origin (AC3). Runs before every route.
@@ -503,12 +510,15 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   // Per-IP limits on discovery reads and booking routes (429 + Retry-After,
   // same `{code, message}` envelope). Registered before every route so it
   // runs ahead of `requirePactlyAuth`. `/health` is not covered.
-  applyRateLimits(app, {
+  const rateLimit: RateLimitSettings = {
     discovery: { max: config.rateLimitDiscoveryMax, windowSeconds: config.rateLimitWindowSeconds },
     booking: { max: config.rateLimitBookingMax, windowSeconds: config.rateLimitWindowSeconds },
+    sponsorDeployment: { max: config.rateLimitSponsorDeployMax, windowSeconds: config.rateLimitWindowSeconds },
+    sponsorWallet: { max: config.rateLimitSponsorWalletMax, windowSeconds: config.rateLimitWindowSeconds },
     trustProxy: config.trustProxy,
     ...options.rateLimit,
-  });
+  };
+  applyRateLimits(app, rateLimit);
 
   // Always generated here: a caller-supplied id would end up in a log that can
   // never be edited.
@@ -632,16 +642,35 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
 
   // Stellar Passkey Kit: browser creates/connects a C… smart wallet; this
   // backend fee-sponsors the deploy and issues a JWT for the G… rail.
-  app.post("/auth/passkey-kit/submit", async (c) => {
+  app.get("/auth/passkey-kit/config", (c) => c.json({ walletWasmHash: config.passkeyWalletWasmHash }));
+
+  app.post(SPONSOR_PATH, bodyLimit({ maxSize: 65_536, onError: (c) =>
+    c.json({ code: "SPONSOR_INVALID_XDR", message: "The envelope is too large." }, 413),
+  }), async (c) => {
+    const auth = c.req.header("Authorization");
+    let wallet: string | undefined;
+    if (auth?.startsWith("Bearer ")) {
+      wallet = (await verifyPactlyJwt(auth.slice(7)).catch(() => undefined))?.walletAddress;
+    }
+    const retry = sponsorshipLimit(c, rateLimit, wallet);
+    if (retry !== undefined) {
+      c.header("Retry-After", String(retry));
+      return c.json({ code: "RATE_LIMITED", message: "Too many sponsorship requests. Try again shortly." }, 429);
+    }
+    if (auth && !wallet) return c.json({ code: "invalid_token", message: "Sign in again to sponsor this call." }, 401);
     const body = await c.req.json().catch(() => undefined);
     const xdr = typeof body?.xdr === "string" ? body.xdr : undefined;
-    if (!xdr) {
-      return c.json({ code: "invalid_request", message: "xdr is required." }, 400);
-    }
+    if (!xdr) return c.json({ code: "invalid_request", message: "xdr is required." }, 400);
     try {
-      const result = await submitPasskeyKitXdr(xdr);
-      return c.json(result);
+      const call = classifySponsoredCall(xdr, wallet, clientIp(c, rateLimit.trustProxy));
+      if (options.passkeySponsorAvailable === false) {
+        throw new SponsorPolicyError("SPONSOR_UNAVAILABLE", "Sponsorship is unavailable on this deployment.", 503);
+      }
+      return c.json(await (options.submitSponsoredWallet ?? submitPasskeyKitXdr)(db, call));
     } catch (error) {
+      if (error instanceof SponsorPolicyError) {
+        return c.json({ code: error.code, message: error.message }, error.status);
+      }
       if (error instanceof PasskeyKitSubmitError) {
         return c.json({ code: "PASSKEY_KIT_SUBMIT", message: error.message }, 502);
       }
@@ -1505,7 +1534,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * its free-cancellation window, moves to another open slot of the same
    * shop. Only the slot and cancellation deadline change -- the escrow
    * contract id, amount and parties stay put, so there is no second escrow. */
-  app.post("/bookings/:id/reschedule", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/reschedule", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -1560,7 +1589,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
   });
 
-  app.post("/bookings/:id/lock", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/lock", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -1624,7 +1653,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
   });
 
-  app.post("/bookings/:id/fund", requirePactlyAuth, requireFreshAssertion, async (c) => {
+  app.post("/bookings/:id/fund", requirePactlyAuth, requireFreshAssertion, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -1682,7 +1711,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
    * enumerable). Submit is allowed after the hold expires (the spec's own
    * "Never" rule) -- role resolution only ever checks existence and
    * ownership, never the hold's own clock. */
-  app.post("/bookings/:id/submit", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/submit", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -2310,7 +2339,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
-  app.post("/me/provider/cash-out", requirePactlyAuth, async (c) => {
+  app.post("/me/provider/cash-out", requirePactlyAuth, idempotency, async (c) => {
     const body = await c.req.json().catch(() => undefined);
     const amount = typeof body?.amount === "string" ? body.amount.trim() : "";
     if (!amount) {
@@ -2325,7 +2354,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
-  app.post("/me/provider/cash-out/:id/submit", requirePactlyAuth, async (c) => {
+  app.post("/me/provider/cash-out/:id/submit", requirePactlyAuth, idempotency, async (c) => {
     const id = c.req.param("id");
     const body = await c.req.json().catch(() => undefined);
     const signedXdr = typeof body?.signedXdr === "string" ? body.signedXdr : "";
@@ -2440,7 +2469,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
-  app.post("/bookings/:id/release", requirePactlyAuth, requireFreshAssertion, async (c) => {
+  app.post("/bookings/:id/release", requirePactlyAuth, requireFreshAssertion, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -2475,7 +2504,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
    * whitelist (Story 3.6 review round), so an unknown reason *or* one that
    * belongs to the other role never reaches the adapter, both surfacing as
    * the identical `400 INVALID_REASON`. */
-  app.post("/bookings/:id/dispute", requirePactlyAuth, requireFreshAssertion, async (c) => {
+  app.post("/bookings/:id/dispute", requirePactlyAuth, requireFreshAssertion, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -2539,6 +2568,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     requirePactlyAuth,
     requireAdmin,
     requireFreshAssertion,
+    idempotency,
     async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
@@ -2800,7 +2830,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     };
   }
 
-  app.post("/bookings/:id/balance/pay", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/balance/pay", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);
@@ -2826,7 +2856,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
-  app.post("/bookings/:id/balance/submit", requirePactlyAuth, async (c) => {
+  app.post("/bookings/:id/balance/submit", requirePactlyAuth, idempotency, async (c) => {
     const bookingId = c.req.param("id");
     if (!bookingId) {
       return c.json({ code: "invalid_request", message: "booking id is required." }, 400);

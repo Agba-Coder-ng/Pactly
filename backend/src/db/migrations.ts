@@ -14,6 +14,27 @@ import type { Database } from "better-sqlite3";
 import { computeAuditHash, computeReasonHash, GENESIS_HASH, type HashedAuditFields } from "../audit/chain.js";
 
 const STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS idempotency_responses (
+    wallet_address TEXT NOT NULL,
+    key TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    status INTEGER,
+    response_body TEXT,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (wallet_address, key)
+  )`,
+  `CREATE TABLE IF NOT EXISTS sponsor_submissions (
+    id TEXT PRIMARY KEY,
+    day TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    caller TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    reserved_fee INTEGER NOT NULL,
+    charged_fee INTEGER,
+    state TEXT NOT NULL DEFAULT 'pending'
+  )`,
   `CREATE TABLE IF NOT EXISTS wallet_login_failures (
     bucket TEXT PRIMARY KEY,
     count INTEGER NOT NULL,
@@ -361,6 +382,10 @@ export const INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
   // Issue #281: one booking's audit trail, and entries by transaction.
   { name: "idx_audit_log_target", sql: "ON audit_log(target_type, target_id, seq)" },
   { name: "idx_audit_log_tx_hash", sql: "ON audit_log(tx_hash) WHERE tx_hash IS NOT NULL" },
+  // Issue #229: the purge of expired idempotency responses.
+  { name: "idx_idempotency_responses_expires_at", sql: "ON idempotency_responses(expires_at)" },
+  // Issue #286: the daily sponsorship budget sum.
+  { name: "idx_sponsor_submissions_day", sql: "ON sponsor_submissions(day)" },
 ];
 
 /**
