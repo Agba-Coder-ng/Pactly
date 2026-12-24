@@ -212,6 +212,13 @@ const STATEMENTS: readonly string[] = [
     processed_at INTEGER NOT NULL,
     PRIMARY KEY (booking_id, event_type)
   )`,
+  `CREATE TABLE IF NOT EXISTS chain_event_anomalies (
+    event_id TEXT PRIMARY KEY,
+    ledger INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    booking_id TEXT,
+    first_seen_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS escrow_contract_deployments (
     booking_id TEXT NOT NULL,
     contract_id TEXT NOT NULL,
