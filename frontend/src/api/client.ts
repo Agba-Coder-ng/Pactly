@@ -5,6 +5,7 @@
  * carrying the backend's own `{code, message, details?}` envelope (AD-11)
  * -- every screen catches this shape, never a raw `Response`.
  */
+import { renewSession, tokenForRequest } from "../lib/pactlySession";
 
 export interface ApiErrorEnvelope {
   code: string;
@@ -36,37 +37,16 @@ function assertionHeaders(assertionToken?: string): HeadersInit | undefined {
   return assertionToken ? { "x-pactly-assertion": assertionToken } : undefined;
 }
 
-/** Issue #271: the session provider registers one expiry handler. When a
- * request answers `401 session_expired`, the handler moves the session to
- * expired, prompts once for passkey re-confirmation, and the failed
- * request is retried once with the fresh token. */
-export type SessionExpiryHandler = () => Promise<string | undefined>;
-let sessionExpiryHandler: SessionExpiryHandler | undefined;
-export function registerSessionExpiryHandler(handler: SessionExpiryHandler | undefined): void {
-  sessionExpiryHandler = handler;
-}
-export function isSessionExpiredError(error: unknown): boolean {
-  return error instanceof ApiError && error.status === 401 && error.code === "session_expired";
-}
-
-async function requestOnce<T>(path: string, init: RequestInit = {}): Promise<T> {
-  let response: Response;
-  try {
-    response = await fetch(`/api${path}`, {
-      ...init,
-      headers: {
-        "content-type": "application/json",
-        ...init.headers,
-      },
-    });
-  } catch {
-    throw new ApiError({ code: "NETWORK", message: "Connection dropped. Your deposit is untouched." }, 0);
-  }
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetchWithRenewal(path, {
+    ...init,
+    headers: { "content-type": "application/json", ...(init.headers as Record<string, string> | undefined) },
+  });
 
   if (!response.ok) {
     const envelope = await response
       .json()
-      .catch(() => ({ code: "unknown_error", message: "Connection dropped. Your deposit is untouched." }));
+      .catch(() => ({ code: "unknown_error", message: "Connection dropped. Please try again." }));
     throw new ApiError(envelope as ApiErrorEnvelope, response.status);
   }
 
@@ -76,49 +56,77 @@ async function requestOnce<T>(path: string, init: RequestInit = {}): Promise<T> 
   return (await response.json()) as T;
 }
 
-async function request<T>(
-  path: string,
-  makeInit: (token?: string) => RequestInit,
-  token?: string,
-): Promise<T> {
-  try {
-    return await requestOnce<T>(path, makeInit(token));
-  } catch (error) {
-    if (!token || !isSessionExpiredError(error) || !sessionExpiryHandler) throw error;
-    const freshToken = await sessionExpiryHandler();
-    if (!freshToken || freshToken === token) throw error;
-    return requestOnce<T>(path, makeInit(freshToken));
+async function fetchWithRenewal(path: string, init: RequestInit): Promise<Response> {
+  // A plain record, not `Headers`: header names keep the case they were
+  // given in (`Idempotency-Key`), as callers and tests read them.
+  const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
+  const authKey = Object.keys(headers).find((name) => name.toLowerCase() === "authorization") ?? "authorization";
+  const original = headers[authKey]?.replace(/^Bearer\s+/i, "");
+  let token = await tokenForRequest(original);
+  const send = async (): Promise<Response> => {
+    if (token) headers[authKey] = `Bearer ${token}`;
+    try {
+      return await fetch(`/api${path}`, { ...init, headers });
+    } catch {
+      throw new ApiError({ code: "NETWORK", message: "Connection dropped. Please try again." }, 0);
+    }
+  };
+  let response = await send();
+  if (response.status === 401 && token && path !== "/auth/renew") {
+    const body = await response.clone().json().catch(() => undefined) as ApiErrorEnvelope | undefined;
+    if (body?.code === "session_expired") {
+      const renewed = await renewSession(token).catch(() => undefined);
+      if (renewed) {
+        token = renewed.token;
+        response = await send();
+      }
+    }
   }
+  return response;
 }
 
 export interface ApiRequestOptions {
   /** A fresh passkey-confirmation token (`/auth/assertion/verify`) for a
    * money action build route. */
   assertionToken?: string;
+  /** Reuse this key when an action is explicitly retried. */
+  idempotencyKey?: string;
 }
 
+const MONEY_POST_PATH = /^(?:\/bookings\/[^/]+\/(?:reschedule|lock|fund|submit|release|dispute|balance\/(?:pay|submit))|\/me\/provider\/cash-out(?:\/[^/]+\/submit)?|\/admin\/bookings\/[^/]+\/resolve)$/;
+const retryKeys = new Map<string, string>();
+
 export function apiGet<T>(path: string, token?: string): Promise<T> {
-  return request<T>(path, (t) => ({ headers: authHeaders(t) }), token);
+  return request<T>(path, { headers: authHeaders(token) });
 }
 
 export function apiPost<T>(path: string, body: unknown, token?: string, options: ApiRequestOptions = {}): Promise<T> {
-  return request<T>(
-    path,
-    (t) => ({
-      method: "POST",
-      headers: { ...authHeaders(t), ...assertionHeaders(options.assertionToken) },
-      body: JSON.stringify(body),
-    }),
-    token,
+  const serializedBody = JSON.stringify(body);
+  const action = MONEY_POST_PATH.test(path) ? `${path}\n${serializedBody}` : undefined;
+  const idempotencyKey = action ? (options.idempotencyKey ?? retryKeys.get(action) ?? crypto.randomUUID()) : undefined;
+  if (action && idempotencyKey) retryKeys.set(action, idempotencyKey);
+  const pending = request<T>(path, {
+    method: "POST",
+    headers: { ...authHeaders(token), ...assertionHeaders(options.assertionToken), ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}) },
+    body: serializedBody,
+  });
+  if (!action) return pending;
+  const clearKey = () => { if (retryKeys.get(action) === idempotencyKey) retryKeys.delete(action); };
+  return pending.then(
+    (value) => { clearKey(); return value; },
+    (error: unknown) => {
+      if (!(error instanceof ApiError && (error.code === "NETWORK" || error.code === "IDEMPOTENCY_IN_PROGRESS"))) clearKey();
+      throw error;
+    },
   );
 }
 
 export function apiPut<T>(path: string, body: unknown, token?: string): Promise<T> {
-  return request<T>(path, (t) => ({ method: "PUT", headers: authHeaders(t), body: JSON.stringify(body) }), token);
+  return request<T>(path, { method: "PUT", headers: authHeaders(token), body: JSON.stringify(body) });
 }
 
 export function apiDelete<T>(path: string, token?: string): Promise<T> {
-  return request<T>(path, (t) => ({ method: "DELETE", headers: authHeaders(t) }), token);
+  return request<T>(path, { method: "DELETE", headers: authHeaders(token) });
 }
 
 /** A binary export (e.g. the provider's bookings CSV). Same auth and typed
@@ -129,16 +137,11 @@ export async function apiDownload(
   path: string,
   token?: string,
 ): Promise<{ blob: Blob; filename?: string }> {
-  let response: Response;
-  try {
-    response = await fetch(`/api${path}`, { headers: authHeaders(token) });
-  } catch {
-    throw new ApiError({ code: "NETWORK", message: "Connection dropped. Your deposit is untouched." }, 0);
-  }
+  const response = await fetchWithRenewal(path, { headers: authHeaders(token) });
   if (!response.ok) {
     const envelope = await response
       .json()
-      .catch(() => ({ code: "unknown_error", message: "Connection dropped. Your deposit is untouched." }));
+      .catch(() => ({ code: "unknown_error", message: "Connection dropped. Please try again." }));
     throw new ApiError(envelope as ApiErrorEnvelope, response.status);
   }
   const filename = response.headers.get("content-disposition")?.match(/filename="?([^";]+)"?/i)?.[1];
