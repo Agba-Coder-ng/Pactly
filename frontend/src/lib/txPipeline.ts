@@ -165,8 +165,11 @@ export interface TxPipelineOptions<TSubmit = unknown> {
   build: (
     assertionToken?: string,
   ) => Promise<BuiltTransaction | string | null | undefined>;
-  /** Sign the unsigned XDR, returning the signed XDR. */
-  sign: (unsignedXdr: string) => Promise<string>;
+  /** Sign the unsigned XDR, returning the signed XDR. Receives the
+   * assertion token from `assertionScope` (undefined when none ran) so
+   * signing routes that require the same fresh confirmation as `build`
+   * can present it instead of prompting again. */
+  sign: (unsignedXdr: string, assertionToken?: string) => Promise<string>;
   /**
    * Submit the signed XDR. Closures should read the *current* session, so
    * a `retrySubmit()` after signing in again uses the fresh one.
@@ -654,7 +657,7 @@ export async function runTxPipeline<TSubmit = unknown>(
     return expiredFailure("signing");
   }
   try {
-    kept.signedXdr = await options.sign(unsignedXdr);
+    kept.signedXdr = await options.sign(unsignedXdr, assertionToken);
   } catch (error) {
     return fail(error, "signing");
   }

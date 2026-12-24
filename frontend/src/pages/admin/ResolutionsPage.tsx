@@ -81,7 +81,7 @@ function DisputeRow({
           const built = await resolveDispute(dispute.bookingId, outcome, session, assertionToken!);
           return { unsignedXdr: built.unsignedXdr };
         },
-        sign: (unsignedXdr) => signXdr(unsignedXdr, session.walletAddress),
+        sign: (unsignedXdr, assertionToken) => signXdr(unsignedXdr, session.walletAddress, assertionToken),
         submit: (signedXdr) => submitSignedTransaction(dispute.bookingId, signedXdr, session),
       });
       if (result.status === "done") {
