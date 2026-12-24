@@ -119,9 +119,6 @@ export async function runJobUnderLease(
       }
       if (lost) throw new LeaseLostError(job.name);
     },
-    assertNotStopping() {
-      if (lost || controller.signal.aborted) throw new LeaseLostError(job.name);
-    },
   };
 
   const timeoutMs = run.timeoutMs ?? job.timeoutMs;

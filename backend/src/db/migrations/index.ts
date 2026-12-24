@@ -85,6 +85,9 @@ function setVersion(sqlite: Database, version: number): void {
 function runMigration(sqlite: Database, migration: Migration): void {
   sqlite
     .transaction(() => {
+      // Another connection may have applied this step since the caller read
+      // the version; the write lock is held now, so this read is current.
+      if (getVersion(sqlite) >= migration.version) return;
       migration.up(sqlite);
       setVersion(sqlite, migration.version);
     })
