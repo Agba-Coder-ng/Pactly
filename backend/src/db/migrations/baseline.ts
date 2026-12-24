@@ -725,81 +725,84 @@ function addMissingColumns(sqlite: Database): void {
   }
 }
 
+/** Creates the audit log once and imports the decisions recorded before it
+ * existed. A database that already has the table is left alone, so the
+ * import never runs twice. */
 function createAuditLog(sqlite: Database): void {
-  const hasAuditLog = sqlite
-    .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_log'`)
-    .get();
-  if (!hasAuditLog) {
-    sqlite.exec(`
-      CREATE TABLE audit_log (
-        seq INTEGER PRIMARY KEY,
-        actor_wallet TEXT,
-        role TEXT NOT NULL,
-        action TEXT NOT NULL,
-        target_type TEXT,
-        target_id TEXT,
-        tx_hash TEXT,
-        request_id TEXT,
-        created_at INTEGER NOT NULL,
-        detail TEXT NOT NULL,
-        prev_hash TEXT NOT NULL,
-        hash TEXT NOT NULL UNIQUE
-      );
-      CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
-        BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
-      CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
-        BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
-      CREATE TRIGGER audit_log_extends_chain BEFORE INSERT ON audit_log
-        WHEN NEW.seq IS NOT (SELECT COALESCE(MAX(seq), 0) + 1 FROM audit_log)
-          OR NEW.prev_hash IS NOT COALESCE((SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1), '${GENESIS_HASH}')
-        BEGIN SELECT RAISE(ABORT, 'audit_log entry does not extend the chain'); END;
-    `);
-  }
+  sqlite
+    .transaction(() => {
+      if (sqlite.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_log'`).get()) return;
+      sqlite.exec(`
+        CREATE TABLE audit_log (
+          seq INTEGER PRIMARY KEY,
+          actor_wallet TEXT,
+          role TEXT NOT NULL,
+          action TEXT NOT NULL,
+          target_type TEXT,
+          target_id TEXT,
+          tx_hash TEXT,
+          request_id TEXT,
+          created_at INTEGER NOT NULL,
+          detail TEXT NOT NULL,
+          prev_hash TEXT NOT NULL,
+          hash TEXT NOT NULL UNIQUE
+        );
+        CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
+          BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+        CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+          BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+        CREATE TRIGGER audit_log_extends_chain BEFORE INSERT ON audit_log
+          WHEN NEW.seq IS NOT (SELECT COALESCE(MAX(seq), 0) + 1 FROM audit_log)
+            OR NEW.prev_hash IS NOT COALESCE((SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1), '${GENESIS_HASH}')
+          BEGIN SELECT RAISE(ABORT, 'audit_log entry does not extend the chain'); END;
+      `);
 
-  // Import already-recorded admin decisions into the chain, exactly as the
-  // old ad-hoc migration did on first open.
-  const decisions = sqlite
-    .prepare(`SELECT id, admin_wallet, action, target_id, reason, decided_at FROM admin_decision_audit ORDER BY decided_at, id`)
-    .iterate() as IterableIterator<{
-      id: string;
-      admin_wallet: string;
-      action: string;
-      target_id: string;
-      reason: string | null;
-      decided_at: number;
-    }>;
-  const entries: (HashedAuditFields & { hash: string })[] = [];
-  let prevHash = GENESIS_HASH;
-  for (const decision of decisions) {
-    const fields: HashedAuditFields = {
-      seq: entries.length + 1,
-      prevHash,
-      actorWallet: decision.admin_wallet,
-      role: "admin",
-      action: `admin.${decision.action}`,
-      targetType: decision.action === "resolve-dispute" ? "booking" : "application",
-      targetId: decision.target_id,
-      txHash: null,
-      requestId: null,
-      createdAt: decision.decided_at,
-      detail: JSON.stringify({
-        decisionId: decision.id,
-        ...(decision.reason === null ? {} : { reasonHash: computeReasonHash(decision.id, decision.reason) }),
-        imported: true,
-      }),
-    };
-    prevHash = computeAuditHash(fields);
-    entries.push({ ...fields, hash: prevHash });
-  }
-  if (entries.length > 0) {
-    const insert = sqlite.prepare(`
-      INSERT INTO audit_log
-        (seq, actor_wallet, role, action, target_type, target_id, tx_hash, request_id, created_at, detail, prev_hash, hash)
-      VALUES
-        (@seq, @actorWallet, @role, @action, @targetType, @targetId, @txHash, @requestId, @createdAt, @detail, @prevHash, @hash)
-    `);
-    for (const entry of entries) insert.run(entry);
-  }
+      // Import already-recorded admin decisions into the chain, exactly as the
+      // old ad-hoc migration did on first open.
+      const decisions = sqlite
+        .prepare(`SELECT id, admin_wallet, action, target_id, reason, decided_at FROM admin_decision_audit ORDER BY decided_at, id`)
+        .iterate() as IterableIterator<{
+          id: string;
+          admin_wallet: string;
+          action: string;
+          target_id: string;
+          reason: string | null;
+          decided_at: number;
+        }>;
+      const entries: (HashedAuditFields & { hash: string })[] = [];
+      let prevHash = GENESIS_HASH;
+      for (const decision of decisions) {
+        const fields: HashedAuditFields = {
+          seq: entries.length + 1,
+          prevHash,
+          actorWallet: decision.admin_wallet,
+          role: "admin",
+          action: `admin.${decision.action}`,
+          targetType: decision.action === "resolve-dispute" ? "booking" : "application",
+          targetId: decision.target_id,
+          txHash: null,
+          requestId: null,
+          createdAt: decision.decided_at,
+          detail: JSON.stringify({
+            decisionId: decision.id,
+            ...(decision.reason === null ? {} : { reasonHash: computeReasonHash(decision.id, decision.reason) }),
+            imported: true,
+          }),
+        };
+        prevHash = computeAuditHash(fields);
+        entries.push({ ...fields, hash: prevHash });
+      }
+      if (entries.length > 0) {
+        const insert = sqlite.prepare(`
+          INSERT INTO audit_log
+            (seq, actor_wallet, role, action, target_type, target_id, tx_hash, request_id, created_at, detail, prev_hash, hash)
+          VALUES
+            (@seq, @actorWallet, @role, @action, @targetType, @targetId, @txHash, @requestId, @createdAt, @detail, @prevHash, @hash)
+        `);
+        for (const entry of entries) insert.run(entry);
+      }
+    })
+    .immediate();
 }
 
 export function ensureIndexes(sqlite: Database): void {
