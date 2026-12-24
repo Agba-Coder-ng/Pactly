@@ -1105,7 +1105,7 @@ test("five periodic ticks fairly visit 500 bookings once with a 100-booking budg
     for (let index = 0; index < 500; index += 1) candidates.push(await seedReconcilableBooking(result));
     const visited = new Set<string>();
     for (let tick = 0; tick < 5; tick += 1) {
-      const batch = await getReconcilableBookings(result.db);
+      const batch = await getReconcilableBookings(result.db, 100);
       assert.equal(batch.length, 100);
       for (const { booking } of batch) {
         assert.ok(!visited.has(booking.id), `booking ${booking.id} must not be revisited before its peers`);
@@ -1115,7 +1115,7 @@ test("five periodic ticks fairly visit 500 bookings once with a 100-booking budg
       }
     }
     assert.equal(visited.size, 500);
-    assert.equal((await getReconcilableBookings(result.db)).length, 100);
+    assert.equal((await getReconcilableBookings(result.db, 100)).length, 100);
   } finally {
     closeDatabase(result);
   }

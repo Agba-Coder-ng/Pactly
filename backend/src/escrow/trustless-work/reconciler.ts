@@ -54,6 +54,7 @@ import {
   getBookingForReconciliation,
   countReconcilableBookings,
   getReconcilableBookings,
+  recordEscrowReconcileAttemptSync,
   recordEscrowReconciledAtSync,
   recordVerifiedSessionCountedSync,
   updateEscrowStateIfNotTerminalSync,
@@ -622,13 +623,16 @@ export interface RunReconcilerResult {
  * mirroring `chain/event-worker.ts`'s own note); a test calls it directly,
  * once or several times, against a real temporary database.
  */
+/** Bookings one periodic tick polls; the rest wait for the next tick. */
+export const RECONCILE_BATCH_BUDGET = 100;
+
 export async function runReconcilerOnce(deps: ReconcilerDeps): Promise<RunReconcilerResult> {
   const startedAt = Date.now();
   const { db, listEscrows, bookingId, log = defaultLog, platformAddress = config.trustlessWorkPlatformAddress } = deps;
 
   const candidates = bookingId
     ? [await getBookingForReconciliation(db, bookingId)].filter((candidate) => candidate !== undefined)
-    : await getReconcilableBookings(db);
+    : await getReconcilableBookings(db, RECONCILE_BATCH_BUDGET);
   const totalCandidates = bookingId ? candidates.length : await countReconcilableBookings(db);
   let applied = 0;
   let duplicates = 0;
@@ -651,7 +655,7 @@ export async function runReconcilerOnce(deps: ReconcilerDeps): Promise<RunReconc
       const attemptedAt = deps.now ?? Math.floor(Date.now() / 1000);
       for (const candidate of candidates) {
         if (candidate.booking.escrowContractId) {
-          recordEscrowReconciledAtSync(db, candidate.booking.id, candidate.booking.escrowContractId, attemptedAt);
+          recordEscrowReconcileAttemptSync(db, candidate.booking.id, candidate.booking.escrowContractId, attemptedAt);
         }
       }
     }

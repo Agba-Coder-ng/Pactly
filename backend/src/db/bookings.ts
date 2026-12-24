@@ -1006,6 +1006,14 @@ export function listConflictingSlotBookings(db: Db, now: number, limit = 100): C
         (b2.escrow_state IS NOT NULL AND b2.escrow_state != 'refunded')
         OR (b2.escrow_state IS NULL AND b2.hold_expires_at >= ${now})
       )
+      -- Pairs already logged are skipped, so they cannot fill the window
+      -- and hide new ones.
+      AND NOT EXISTS (
+        SELECT 1 FROM conflict_warning_pairs p
+        WHERE p.slot_id = b1.slot_id
+          AND p.booking_id_a = MIN(b1.id, b2.id)
+          AND p.booking_id_b = MAX(b1.id, b2.id)
+      )
     ORDER BY b1.slot_id ASC, b1.id ASC, b2.id ASC
     LIMIT ${Math.max(1, Math.min(100, Math.floor(limit)))}
   `);
@@ -1053,8 +1061,8 @@ export interface ReconcilableBooking {
  * "stale or out-of-order row" guard starts here, at the query itself, not
  * only in the reconciler's own per-row logic).
  */
-export async function getReconcilableBookings(db: Db, limit = 100): Promise<ReconcilableBooking[]> {
-  const rows = await db
+export async function getReconcilableBookings(db: Db, limit?: number): Promise<ReconcilableBooking[]> {
+  const query = db
     .select({ booking: bookings, providerAddress: providerProfiles.walletAddress })
     .from(bookings)
     .innerJoin(providerProfiles, eq(bookings.providerProfileId, providerProfiles.id))
@@ -1076,8 +1084,15 @@ export async function getReconcilableBookings(db: Db, limit = 100): Promise<Reco
         sql`(${bookings.escrowState} IS NULL OR ${bookings.escrowState} NOT IN ${TERMINAL_ESCROW_STATES_SQL})`,
       ),
     )
-    .orderBy(asc(bookings.escrowReconciledAt), asc(bookings.id))
-    .limit(Math.max(1, Math.min(100, Math.floor(limit))));
+    // A failed partner attempt counts as a visit, so the next tick moves on
+    // to bookings that have waited longer.
+    .orderBy(
+      sql`MAX(COALESCE(${bookings.escrowReconciledAt}, 0), COALESCE(${bookings.escrowReconcileAttemptedAt}, 0))`,
+      asc(bookings.id),
+    );
+  // Callers that read every open booking (open disputes, the native
+  // reconciler) pass no limit; the Trustless Work tick passes its budget.
+  const rows = await (limit === undefined ? query : query.limit(Math.max(1, Math.floor(limit))));
   return rows.map((row) => ({ booking: row.booking, providerAddress: row.providerAddress }));
 }
 
@@ -1153,6 +1168,17 @@ export function recordTtlObservationSync(
 }
 
 /** Marks the time a booking's chain read and reconciliation completed. */
+/** Marks a reconcile attempt that could not reach the partner. It moves the
+ * booking back in the polling order without claiming it was reconciled. */
+export function recordEscrowReconcileAttemptSync(db: DbOrTx, bookingId: string, contractId: string, now: number): void {
+  db.run(sql`
+    UPDATE bookings
+    SET escrow_reconcile_attempted_at = ${now}
+    WHERE id = ${bookingId}
+      AND escrow_contract_id = ${contractId}
+  `);
+}
+
 export function recordEscrowReconciledAtSync(db: DbOrTx, bookingId: string, contractId: string, now: number): void {
   db.run(sql`
     UPDATE bookings
