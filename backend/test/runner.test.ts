@@ -534,7 +534,12 @@ function ttlKeeperJob(db: Db, logs: string[], enabled: boolean, onRun: () => voi
 }
 
 function context(): JobContext {
-  return { assertLease: () => undefined, signal: new AbortController().signal, startedAt: Date.now() };
+  return {
+    assertLease: () => undefined,
+    assertNotStopping: () => undefined,
+    signal: new AbortController().signal,
+    startedAt: Date.now(),
+  };
 }
 
 test("the ttl-keeper job is skipped with one log line when the native adapter or operations account is missing", async () => {
