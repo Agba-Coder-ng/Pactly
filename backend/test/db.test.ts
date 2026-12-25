@@ -1177,8 +1177,9 @@ test("an old-fixture database already stamped at version 1 is self-healed, not r
 
     runMigrations(sqlite);
 
-    // Still version 1 (the latest), and the missing later column was added by self-heal.
-    assert.equal(getVersion(sqlite), 1);
+    // Version 2 adds conflict warning deduplication, while baseline
+    // self-healing restores columns from the pre-versioned schema.
+    assert.equal(getVersion(sqlite), LATEST);
     assert.ok(hasColumn(sqlite, "bookings", "client_reminder_silenced"));
     assert.ok(hasColumn(sqlite, "bookings", "escrow_entry_archived"));
   } finally {
