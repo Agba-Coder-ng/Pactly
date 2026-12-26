@@ -767,6 +767,15 @@ export const processedEvents = sqliteTable(
   (table) => [primaryKey({ columns: [table.bookingId, table.eventType] })],
 );
 
+/** Malformed or unknown RPC events that must remain visible without changing a booking. */
+export const chainEventAnomalies = sqliteTable("chain_event_anomalies", {
+  eventId: text("event_id").primaryKey(),
+  ledger: integer("ledger").notNull(),
+  reason: text("reason").notNull(),
+  bookingId: text("booking_id"),
+  firstSeenAt: integer("first_seen_at").notNull(),
+});
+
 /**
  * Story 2.6's own reconciler dedupe ledger (amended 2026-09-19): the
  * reconciler no longer discovers events off `EscrowEvent.kind` (the SDK
