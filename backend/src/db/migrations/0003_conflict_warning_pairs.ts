@@ -3,7 +3,7 @@ import type { Database } from "better-sqlite3";
 import type { Migration } from "./index.js";
 
 export const migration: Migration = {
-  version: 2,
+  version: 3,
   up(sqlite: Database): void {
     sqlite.exec(`
       CREATE TABLE IF NOT EXISTS conflict_warning_pairs (

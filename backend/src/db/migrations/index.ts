@@ -24,7 +24,8 @@ import type { Database } from "better-sqlite3";
 
 import { selfHealBaseline } from "./baseline.js";
 import { migration as initialMigration } from "./0001_initial.js";
-import { migration as conflictWarningPairsMigration } from "./0002_conflict_warning_pairs.js";
+import { migration as chainEventAnomaliesMigration } from "./0002_chain_event_anomalies.js";
+import { migration as conflictWarningPairsMigration } from "./0003_conflict_warning_pairs.js";
 
 export interface Migration {
   /** Monotonically increasing version number. Applied in ascending order. */
@@ -39,7 +40,7 @@ export interface Migration {
 
 /** The schema version this code understands. Bump this and add a migration
  * file whenever the database schema changes. */
-export const MIGRATIONS: readonly Migration[] = [initialMigration, conflictWarningPairsMigration];
+export const MIGRATIONS: readonly Migration[] = [initialMigration, chainEventAnomaliesMigration, conflictWarningPairsMigration];
 export const LATEST = MIGRATIONS[MIGRATIONS.length - 1]!.version;
 
 export const SCHEMA_VERSION_TABLE = "schema_version";
